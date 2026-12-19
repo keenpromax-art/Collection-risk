@@ -1,0 +1,9 @@
+[server]
+maxUploadSize = 2000       # MB - a 1,000,000-row CSV is ~300 MB
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+primaryColor = "#1F3864"
