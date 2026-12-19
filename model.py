@@ -1,0 +1,825 @@
+"""
+model.py - Collection risk model engine (no Streamlit dependency).
+
+Scope  : Was bucket = Current / 1-30   ->   Current bucket = Current / 1-30 / 31-60
+         Bad loan = 31-60.  1-30 = watchlist.  Current = early warning.
+Input  : your base-data extract (one row per account). NO past-month payment columns needed.
+Output : scored customer table, summary tables, roll-rate matrices, priority queues, Excel report.
+"""
+import io
+import re
+import datetime as dt
+import numpy as np
+import pandas as pd
+
+BUCKETS = ["Current", "1-30", "31-60"]
+RANK = {b: i for i, b in enumerate(BUCKETS)}
+SEGMENT = {"Current": "Current", "1-30": "Watchlist 1-30", "31-60": "Bad Loan"}
+SEGMENT_ORDER = ["Bad Loan", "Watchlist 1-30", "Current"]
+COMPONENTS = [("s_dpd", "S1 DPD"), ("s_roll", "S2 Roll Direction"), ("s_arr", "S3 Arrears Intensity"),
+              ("s_emi", "S4 EMIs In Arrears"), ("s_late", "S5 Last-Payment Lateness"), ("s_rec", "S6 Recency"),
+              ("s_npa", "S7 NPA History"), ("s_mob", "S8 MOB Vintage"), ("s_sch", "S9 Scheme Risk"),
+              ("s_out", "S10 Outstanding %"), ("s_ew", "S11 Early-Warning Flags")]
+EW_FLAGS = [("ew1", "FirstEMI", "EW1 First-EMI default (MOB<=3 and DPD>0)"),
+            ("ew2", "PastMaturity", "EW2 Past maturity with POS outstanding (MOB>=Tenure)"),
+            ("ew3", "ConsecDelinq", "EW3 Consecutive delinquency (was 1-30, still 1-30 or worse)"),
+            ("ew4", "HighTicket", "EW4 High-ticket delinquent"),
+            ("ew5", "StalePayer", "EW5 Stale payer (Current bucket, long since last payment)")]
+
+
+def default_params():
+    return {
+        "report_date": None,                       # None => auto-detect from data
+        "weights": {"s_dpd": 22, "s_roll": 14, "s_arr": 12, "s_emi": 11, "s_late": 6, "s_rec": 5,
+                    "s_npa": 8, "s_mob": 5, "s_sch": 5, "s_out": 4, "s_ew": 8},
+        "max_dpd": 60, "arr_cap": 0.15, "late_cap": 30, "grace": 30, "rec_cap": 120,
+        "roll_scores": {"Flow": 100, "Stable": 40, "Roll back": 10},
+        "emi_scores": {0: 0, 1: 40, 2: 75, 3: 100},
+        "npa_sev": {"-": 0, "P": 0, "REGULAR": 0, "A": 1, "N": 2, "F": 2, "NPA 1": 3, "NPA 3": 4},
+        "mob_curve": [(0, 70), (4, 90), (7, 100), (13, 70), (25, 40), (37, 25)],
+        "scheme_pts": {"302": 35, "303": 40, "305": 50, "570": 60, "538": 70, "581": 50, "G221": 55, "G223": 70},
+        "scheme_default": 50,
+        "floors": {"Current": 0, "1-30": 0, "31-60": 60},
+        "tiers": [(0, "Low", "Soft reminder before due date"),
+                  (20, "Moderate", "Daily calling"),
+                  (42, "High", "Regular home visit + AUM/UM visit"),
+                  (60, "Critical", "Regular home visit + UM/TSM visits")],
+        "na_action": "Account closed",             # action text for n/a (not scored / closed) accounts
+        "flow61": 0.60, "mult_min": 0.5, "mult_max": 1.5, "tilt": 0.20, "pcap": 0.95,
+        "scenarios": {"Base": 1.0, "Mild stress": 1.2, "Severe stress": 1.4, "Improvement": 0.85},
+        "scenario": "Base",
+        "flow_basis": "Observed (Was -> Current)",   # or "Projected month-end"
+        "fallback_flow": [0.21, 0.80],             # used only if a Was-bucket row has no accounts
+        "pre_due_days": 7, "pre_due_min": 25,
+        "ew_points": 34, "stale_days": 45, "first_emi_mob": 3,
+        "high_ticket": {"GEL": 250000, "SG": 70000}, "high_ticket_default": 250000,
+        "queue_basis": "Score x POS", "queue_n": 200,
+    }
+
+
+# ----------------------------------------------------------------------------- column mapping
+# canonical: (exact normalised names, prefixes)
+ALIASES = {
+    "acct": (["ACCOUNTID", "ACCOUNT_ID", "ACCOUNT_NO", "ACCOUNT_NUMBER", "LOANID", "LOAN_ID"], []),
+    "client": (["CLIENTID", "CLIENT_ID"], []),
+    "branch_id": (["OURBRANCHID", "BRANCH_ID", "BRANCHID"], []),
+    "branch": (["BRANCH_NAME", "BRANCHNAME", "BRANCH"], []),
+    "state": (["STATE"], []),
+    "cluster": (["CLUSTER", "CLUSTER_NAME", "CLUSTERNAME"], []),
+    "zone": (["ZONE", "ZONE_NAME", "ZONENAME"], []),
+    "center_id": (["CENTER_ID", "CENTRE_ID", "CENTERID"], []),
+    "center_name": (["CENTER_NAME", "CENTRE_NAME", "CENTERNAME"], []),
+    "cust_name": (["CUSTOMER_NAME", "CUSTOMERNAME", "CLIENT_NAME"], []),
+    "mobile": (["MOBILE", "MOBILE_NO", "PHONE"], []),
+    "disb_date": (["DISBURSALDATE", "DISBURSAL_DATE", "DISBURSEMENT_DATE"], []),
+    "scheme": (["PRODUCTID", "PRODUCT_ID", "SCHEME", "SCHEME_CODE"], []),
+    "scheme_desc": (["SCHEMEDESC", "SCHEME_DESC", "SCHEME_DESCRIPTION"], []),
+    "product": (["PRODUCT_1", "PRODUCT1", "PRODUCT", "PRODUCT_TYPE"], []),
+    "secured": (["SECURED_UNSECURED"], ["SECURED"]),
+    "emi": (["CURRENT_INSTALLMENT", "CURRENT_INSTALLMENT_AMOUNT"], ["CURRENT_INSTALL"]),
+    "mob": (["MOB"], []), "tenure": (["TENURE"], []),
+    "pos": (["CURRENT_POS"], []), "dpd": (["CURRENT_DPD"], []), "bucket": (["CURRENT_BUCKET"], []),
+    "cur_npa": (["CURRENT_NPA_STAGE", "CURRENT_NPA_STAGE_ID"], ["CURRENT_NPA"]),
+    "wpos": (["WAS_IS_POS"], []), "wdpd": (["WAS_IS_DPD"], []), "wbucket": (["WAS_IS_BUCKET"], []),
+    "wnpa": (["WAS_IS_NPA_STAGE", "WAS_IS_NPA_STAGE_ID"], ["WAS_IS_NPA"]),
+    "parr": (["PRINCIPAL_ARREARS"], ["PRINCIPAL_ARREA"]), "iarr": (["INTEREST_ARREARS"], ["INTEREST_ARREA"]),
+    "tarr": (["TOTAL_ARREARS"], ["TOTAL_ARREA"]),
+    "fo": (["FIELD_OFFICER_ID", "FIELD_OFFICER", "FO_ID"], []),
+    "first_emi": (["FIRSTEMIDATE", "FIRST_EMI_DATE"], []), "last_emi": (["LASTEMIDATE", "LAST_EMI_DATE"], []),
+    "status": (["STATUS"], []), "lastpaid": (["LAST_PAID_DATE", "LASTPAIDDATE"], []),
+    "closed_date": (["CLOSEDDATE", "CLOSED_DATE"], []), "wo_date": (["WRITEOFF_DATE", "WRITE_OFF_DATE"], []),
+    "wo_pos": (["WRITTENOFF_POS", "WRITTEN_OFF_POS"], []), "system": (["SYSTEM"], []),
+    "int_rec": (["INTEREST_RECOVERED"], ["INTEREST_RECOV"]),
+    "prin_rec": (["PRINCIPLE_RECOVERED", "PRINCIPAL_RECOVERED"], ["PRINCIPLE_RECOV", "PRINCIPAL_RECOV"]),
+    "loan": (["LOANAMOUNT", "LOAN_AMOUNT"], []),
+    "roll": (["ROLL_RATES", "ROLL_RATE"], []),
+    "proj_dpd": (["PROJECTED_DPD"], []), "proj_bucket": (["PROJECTED_BUCKET"], ["PROJECTED_BUCK"]),
+    "cur_due": (["CURRENT_MONTH_DUE_DATE"], ["CURRENT_MONTH_DU"]),
+    "cur_emi": (["CURRENT_MONTH_EMI", "CURRENT_MONTH_EMI_AMOUNT"], ["CURRENT_MONTH_E"]),
+    "next_due": (["NEXT_MONTH_DUE_DATE"], ["NEXT_MONTH_DU"]),
+    "next_emi": (["NEXT_MONTH_EMI_AMOUNT", "NEXT_MONTH_EMI"], ["NEXT_MONTH_EMI"]),
+}
+REQUIRED = ["acct", "zone", "cluster", "branch", "product", "scheme", "mob", "tenure", "pos", "dpd",
+            "bucket", "wbucket", "tarr", "status"]
+FRIENDLY = {"acct": "AccountID", "zone": "ZONE", "cluster": "Cluster", "branch": "Branch Name", "product": "Product-1",
+            "scheme": "ProductID", "mob": "MOB", "tenure": "TENURE", "pos": "CURRENT_POS", "dpd": "CURRENT DPD",
+            "bucket": "CURRENT_BUCKET", "wbucket": "WAS_IS_BUCKET", "tarr": "TOTAL_ARREARS", "status": "STATUS"}
+
+
+def _norm(h):
+    return re.sub(r"[^A-Z0-9]+", "_", str(h).upper()).strip("_")
+
+
+def map_columns(columns):
+    """Return {canonical: source_header}. Exact names first, then prefixes (headers truncated in Excel)."""
+    normed = [(c, _norm(c)) for c in columns]
+    used, mapping = set(), {}
+    for canon, (exact, _) in ALIASES.items():
+        for c, n in normed:
+            if c not in used and n in exact:
+                mapping[canon] = c; used.add(c); break
+    for canon, (_, prefixes) in ALIASES.items():
+        if canon in mapping or not prefixes:
+            continue
+        for c, n in normed:
+            if c not in used and any(n.startswith(p) for p in prefixes):
+                mapping[canon] = c; used.add(c); break
+    return mapping
+
+
+# ----------------------------------------------------------------------------- parsing helpers
+_BLANKS = {"-", "", " ", "nan", "NaN", "NaT", "None", "NULL", "null", "N/A", "NA"}
+
+
+def _str(s):
+    x = s.astype(object).where(s.notna(), "").astype(str).str.strip()
+    x = x.str.replace(r"\.0$", "", regex=True)
+    return x.where(~x.isin(_BLANKS), "")
+
+
+def _num(s):
+    if s.dtype.kind in "fiu":
+        return s.astype(float)
+    t = s.astype(object).where(s.notna(), "").astype(str).str.replace(",", "", regex=False).str.strip()
+    return pd.to_numeric(t, errors="coerce")
+
+
+_DATE_FORMATS = ("%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y", "%Y-%m-%d %H:%M:%S", "%d-%b-%Y", "%d-%b-%y")
+
+
+def _date(s):
+    if pd.api.types.is_datetime64_any_dtype(s):
+        return s
+    out = pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns]")
+    types = s.map(type)
+    is_dt = types.isin([pd.Timestamp, dt.datetime, dt.date])
+    if is_dt.any():
+        out[is_dt] = pd.to_datetime(s[is_dt].astype(object), errors="coerce")
+    isnum = types.isin([int, float, np.int64, np.float64, np.int32, np.float32]) & s.notna()
+    if isnum.any():                                  # Excel serial numbers
+        out[isnum] = pd.to_datetime(s[isnum].astype(float), unit="D", origin="1899-12-30", errors="coerce")
+    rest = ~(is_dt | isnum)
+    if rest.any():
+        txt = s[rest].astype(object).where(s[rest].notna(), "").astype(str).str.strip()
+        txt = txt.where(~txt.isin(_BLANKS))
+        p = pd.Series(pd.NaT, index=txt.index, dtype="datetime64[ns]")
+        for fmt in _DATE_FORMATS:
+            miss = p.isna() & txt.notna()
+            if not miss.any():
+                break
+            p[miss] = pd.to_datetime(txt[miss], format=fmt, errors="coerce")
+        out[txt.index] = p
+    return out
+
+
+def _bucket(s):
+    t = s.astype(object).where(s.notna(), "").astype(str).str.upper().str.replace(r"\s+", "", regex=True)
+    out = pd.Series(np.nan, index=s.index, dtype=object)
+    out[t.isin(["CURRENT", "CUR", "0", "REGULAR", "NODUE"])] = "Current"
+    out[t.isin(["1-30", "01-30", "1TO30", "1-30DPD"])] = "1-30"
+    out[t.isin(["30-60", "31-60", "30TO60", "31TO60", "31-60DPD"])] = "31-60"
+    other = out.isna() & ~t.isin(["", "-", "NAN", "NONE"])
+    out[other] = "Other:" + t[other]
+    return out
+
+
+def _roll(s):
+    t = s.astype(object).where(s.notna(), "").astype(str).str.upper().str.replace(r"[\s_]+", "", regex=True)
+    out = pd.Series(np.nan, index=s.index, dtype=object)
+    out[t == "FLOW"] = "Flow"; out[t == "STABLE"] = "Stable"; out[t.isin(["ROLLBACK", "ROLLBK"])] = "Roll back"
+    return out
+
+
+def _nonblank(s):
+    t = s.astype(object).where(s.notna(), "").astype(str).str.strip()
+    return ~t.isin(_BLANKS)
+
+
+def _bio(source):
+    if isinstance(source, (bytes, bytearray)):
+        return io.BytesIO(source)
+    source.seek(0)
+    return source
+
+
+def peek_columns(source, filename):
+    """Header names of a CSV / Parquet file without reading the data (None for Excel)."""
+    name = filename.lower()
+    if name.endswith((".csv", ".txt")):
+        bio = _bio(source)
+        cols = list(pd.read_csv(bio, nrows=0, dtype=str).columns)
+        bio.seek(0)
+        return cols
+    if name.endswith(".parquet"):
+        import pyarrow.parquet as pq
+        return list(pq.ParquetFile(_bio(source)).schema_arrow.names)
+    return None
+
+
+def iter_raw(source, filename, usecols, chunk_rows=100_000):
+    """Yield raw DataFrames of at most chunk_rows rows, reading only the columns the model needs."""
+    name = filename.lower()
+    bio = _bio(source)
+    if name.endswith((".csv", ".txt")):
+        yield from pd.read_csv(bio, dtype=str, keep_default_na=False, usecols=usecols, chunksize=chunk_rows)
+    else:
+        import pyarrow.parquet as pq
+        for batch in pq.ParquetFile(bio).iter_batches(batch_size=chunk_rows, columns=usecols):
+            yield batch.to_pandas()
+
+
+def load_raw(data, filename: str):
+    """Read a whole Excel / CSV file into one DataFrame (fine up to ~200k rows; use load_and_standardize for more)."""
+    bio = _bio(data)
+    if filename.lower().endswith((".csv", ".txt")):
+        return pd.read_csv(bio, dtype=object, keep_default_na=False)
+    last = None
+    for eng in ("calamine", "openpyxl"):
+        try:
+            bio.seek(0)
+            return pd.read_excel(bio, dtype=object, engine=eng)
+        except Exception as e:      # noqa
+            last = e
+    raise last
+
+
+KEEP = {"acct", "zone", "cluster", "branch", "state", "fo", "cust_name", "mobile", "product", "scheme", "disb_date", "loan", "tenure", "mob", "emi",
+        "cur_emi", "pos", "wpos", "bucket", "dpd", "wbucket", "wdpd", "wnpa", "roll", "proj_bucket", "tarr", "parr", "iarr", "lastpaid", "first_emi",
+        "cur_due", "next_due", "status", "closed_date", "wo_date", "wo_pos", "client", "center_name"}
+LEAN_ROWS = 150_000          # above this many accounts client / center_name are dropped to save memory
+LOWCARD = ["zone", "cluster", "branch", "state", "center_name", "product", "scheme", "status", "wnpa", "cur_npa", "secured",
+           "fo", "branch_id", "scheme_desc", "system", "bucket", "wbucket", "proj_bucket", "roll"]
+
+
+def _new_info(mapping):
+    return {"mapping": mapping, "missing_required": [c for c in REQUIRED if c not in mapping],
+            "missing_optional": [c for c in ALIASES if c not in mapping and c not in REQUIRED],
+            "rows_in": 0, "dups_dropped": 0, "date_issues": {}}
+
+
+def _standardize(raw: pd.DataFrame, mapping: dict):
+    """Rename to canonical fields and parse types for one chunk. Returns (df, date_issue_counts)."""
+    raw = raw.reset_index(drop=True)
+    d = pd.DataFrame(index=raw.index)
+    for canon, src in mapping.items():
+        if canon in KEEP:
+            d[canon] = raw[src]
+    for c in ["acct", "client", "fo", "cust_name", "mobile"]:
+        if c in d: d[c] = _str(d[c])
+    for c in ["zone", "cluster", "branch", "state", "center_name"]:
+        d[c] = _str(d[c]) if c in d else "Unknown"
+        d[c] = d[c].replace("", "Unknown")
+    d["product"] = _str(d["product"]).str.upper().replace("", "UNKNOWN")
+    d["scheme"] = _str(d["scheme"]).str.upper().replace("", "UNKNOWN")
+    d["status"] = _str(d["status"]).str.upper()
+    d["wnpa"] = _str(d["wnpa"]).str.upper().replace("", "-") if "wnpa" in d else "-"
+    for c in ["mob", "tenure", "pos", "dpd", "wpos", "wdpd", "parr", "iarr", "tarr", "emi", "loan", "cur_emi", "wo_pos"]:
+        d[c] = _num(d[c]) if c in d else np.nan
+    issues = {}
+    for c in ["disb_date", "first_emi", "lastpaid", "closed_date", "wo_date", "cur_due", "next_due"]:
+        if c in d:
+            before = int(_nonblank(raw[mapping[c]]).sum())
+            d[c] = _date(d[c])
+            issues[c] = before - int(d[c].notna().sum())
+        else:
+            d[c] = pd.NaT
+    d["bucket"] = _bucket(d["bucket"]); d["wbucket"] = _bucket(d["wbucket"])
+    d["proj_bucket"] = _bucket(d["proj_bucket"]) if "proj_bucket" in d else np.nan
+    d["roll"] = _roll(d["roll"]) if "roll" in d else np.nan
+    d["tarr"] = d["tarr"].fillna(d["parr"].fillna(0) + d["iarr"].fillna(0)).fillna(0)
+    d["dpd"] = d["dpd"].fillna(0)
+    d["pos"] = d["pos"].fillna(0)
+    d["wdpd"] = d["wdpd"].fillna(0)
+    for c in LOWCARD:          # repeated labels -> int codes + a tiny label list (about 50x smaller than one string per row)
+        if c in d:
+            d[c] = d[c].astype("category")
+    return d, issues
+
+
+def _concat(parts):
+    if len(parts) == 1:
+        return parts[0]
+    from pandas.api.types import union_categoricals
+    out = {}
+    for c in parts[0].columns:
+        cols = [p[c] for p in parts]
+        if isinstance(cols[0].dtype, pd.CategoricalDtype):
+            try:
+                out[c] = pd.Series(union_categoricals(cols, ignore_order=True))
+            except TypeError:                     # e.g. a chunk where the column was entirely blank
+                out[c] = pd.concat([x.astype(object) for x in cols], ignore_index=True).astype("category")
+        else:
+            out[c] = pd.concat(cols, ignore_index=True)
+    return pd.DataFrame(out)
+
+
+def _finish(parts, info):
+    d = _concat(parts)
+    del parts
+    dup = d["acct"].duplicated(keep="first")
+    info["dups_dropped"] = int(dup.sum())
+    bad = dup | (d["acct"] == "")
+    if bad.any():
+        d = d[~bad].reset_index(drop=True)
+    if len(d) > LEAN_ROWS:
+        d = d.drop(columns=[c for c in ("client", "center_name") if c in d.columns])
+    for c in LOWCARD:                              # drop unused labels (e.g. blank placeholders) so tables stay tidy
+        if c in d and isinstance(d[c].dtype, pd.CategoricalDtype):
+            d[c] = d[c].cat.remove_unused_categories()
+    trim_memory()
+    return d
+
+
+def standardize(raw: pd.DataFrame):
+    """Whole-DataFrame version (demo data, small files, tests). Returns (df, info)."""
+    mapping = map_columns(list(raw.columns))
+    info = _new_info(mapping); info["rows_in"] = len(raw)
+    if info["missing_required"]:
+        return None, info
+    d, iss = _standardize(raw, mapping)
+    info["date_issues"] = iss
+    return _finish([d], info), info
+
+
+def load_and_standardize(source, filename, chunk_rows=100_000, progress=None):
+    """Memory-lean loader for big files (CSV / Parquet are streamed in chunks - recommended above ~200k rows;
+    Excel is read in one go). source = bytes or a file-like object. Returns (df, info)."""
+    cols = peek_columns(source, filename)
+    if cols is None:                                   # Excel
+        return standardize(load_raw(source, filename))
+    mapping = map_columns(cols)
+    info = _new_info(mapping)
+    if info["missing_required"]:
+        return None, info
+    parts, iss = [], {}
+    for raw in iter_raw(source, filename, list(mapping.values()), chunk_rows):
+        d, di = _standardize(raw, mapping)
+        parts.append(d); info["rows_in"] += len(raw)
+        for k, v in di.items():
+            iss[k] = iss.get(k, 0) + v
+        if progress:
+            progress(info["rows_in"])
+    info["date_issues"] = iss
+    return _finish(parts, info), info
+
+
+def detect_report_date(d):
+    cands = [d["lastpaid"].max(), d["closed_date"].max()]
+    cands = [c for c in cands if pd.notna(c)]
+    return (max(cands).date() if cands else dt.date.today())
+
+
+# ----------------------------------------------------------------------------- the model
+def _mob_score(mob, curve):
+    curve = sorted(curve)
+    bounds = np.array([b for b, _ in curve], dtype=float); vals = np.array([v for _, v in curve], dtype=float)
+    idx = np.clip(np.searchsorted(bounds, np.nan_to_num(mob, nan=0.0), side="right") - 1, 0, len(vals) - 1)
+    return vals[idx]
+
+
+def _stress(pct, s, P):
+    """Stressed roll matrix and flow rates for stress factor s (same logic as the Excel Roll_Rates sheet)."""
+    st = np.zeros((2, 3))
+    for i in range(2):
+        for j in range(3):
+            st[i, j] = min(1, pct[i, j] * s) if i < j else (pct[i, j] / s if i > j else 0)
+        st[i, i] = max(0, 1 - (st[i].sum() - st[i, i]))
+    flow_used = np.array([st[0, 1] + st[0, 2], st[1, 2], min(P["pcap"], P["flow61"] * s)])
+    return st, flow_used
+
+
+def _labels(items):
+    return np.array(items, dtype=object)
+
+
+def trim_memory():
+    """Give freed memory back to the OS (glibc) - keeps the resident size low after big frames are released."""
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:       # noqa  (not Linux / not glibc)
+        pass
+
+
+def _cmap(s, mapping, default=np.nan):
+    """Vectorised dict lookup for category / string columns: maps the few categories, then indexes by code
+    (never builds a million Python objects). Returns a float Series."""
+    if isinstance(s.dtype, pd.CategoricalDtype):
+        cats = s.cat.categories
+        out = np.full(len(s), float(default) if default == default else np.nan)
+        if len(cats):
+            lut = np.array([float(mapping[c]) if c in mapping else (float(default) if default == default else np.nan) for c in cats])
+            codes = s.cat.codes.to_numpy()
+            ok = codes >= 0
+            out[ok] = lut[codes[ok]]
+        return pd.Series(out, index=s.index)
+    r = s.map(mapping)
+    return r.fillna(default) if default == default else r
+
+
+def _cat(labels, idx):
+    """Categorical from integer positions into a label list (labels may repeat -> merged)."""
+    uniq = list(dict.fromkeys(labels))
+    remap = np.array([uniq.index(l) for l in labels])
+    return pd.Categorical.from_codes(remap[np.asarray(idx, dtype=int)], uniq)
+
+
+def run_model(d_in: pd.DataFrame, P: dict):
+    d = d_in.copy(deep=False)                       # shares the input columns; only new columns are added
+    rd = pd.Timestamp(P["report_date"] or detect_report_date(d))
+    idx = d.index
+
+    # ---------------- scope (integer codes -> shared label objects, cheap at 1M rows)
+    f64 = lambda c: d[c].to_numpy(dtype=float)
+    wo = (d["wo_date"].notna() | (d["wo_pos"].fillna(0) > 0) | d["status"].isin(["W", "WO", "WRITTENOFF", "WRITTEN OFF"])).to_numpy()
+    stat_a = d["status"].eq("A").to_numpy()
+    in_cur = d["bucket"].isin(BUCKETS).to_numpy(); in_was = d["wbucket"].isin(["Current", "1-30"]).to_numpy()
+    scope_code = np.select([wo, d["status"].eq("C").to_numpy(), ~stat_a, stat_a & ~in_cur, stat_a & ~in_was], [0, 1, 2, 3, 4], 5)
+    SCOPE_LABELS = ["Written off", "Closed", "Other status", "Out of scope - Current bucket", "Out of scope - Was bucket", "In scope"]
+    d["Scope"] = pd.Categorical.from_codes(scope_code, SCOPE_LABELS)
+    act = scope_code == 5
+    crank = _cmap(d["bucket"], RANK, 0).astype(int).to_numpy()
+    wrank = _cmap(d["wbucket"], RANK, 0).astype(int).to_numpy()
+    d["crank"] = crank.astype(np.int8); d["wrank"] = wrank.astype(np.int8)
+
+    # ---------------- roll direction
+    R3 = ["Flow", "Stable", "Roll back"]
+    rcode = np.where(crank > wrank, 0, np.where(crank < wrank, 2, 1))
+    gcode = _cmap(d["roll"], {"Flow": 0, "Stable": 1, "Roll back": 2}, -1).to_numpy().astype(int)
+    roll_ok = gcode >= 0
+    d["roll_final"] = pd.Categorical.from_codes(np.where(roll_ok, gcode, rcode), R3)
+    d["roll_derived"] = pd.Categorical.from_codes(rcode, R3)
+
+    # ---------------- payment / arrears features (no past-month payment columns needed)
+    emi_ref = d["emi"].where(d["emi"] > 0, d["cur_emi"]).fillna(0)
+    ratio = np.where(emi_ref > 0, d["tarr"] / emi_ref.replace(0, np.nan), np.nan)
+    emis = np.where(emi_ref > 0, np.where(np.nan_to_num(ratio) < 0.1, 0, np.maximum(1, np.round(np.nan_to_num(ratio)))), crank)
+    d["EMIs in arrears"] = np.clip(emis, 0, 3).astype(np.int8)
+    due_day = d["cur_due"].dt.day.fillna(d["first_emi"].dt.day).fillna(5)
+    p = d["lastpaid"]
+    day = np.minimum(due_day, p.dt.days_in_month)
+    cand = pd.to_datetime(pd.DataFrame({"year": p.dt.year, "month": p.dt.month, "day": day}), errors="coerce")
+    cand = cand.where(cand <= p, cand - pd.DateOffset(months=1))
+    d["Last payment lateness (days)"] = (p - cand).dt.days.clip(lower=0).fillna(0).astype(np.float32)
+    d["Days since last paid"] = (rd - p).dt.days.clip(lower=0).fillna(P["rec_cap"]).astype(np.float32)
+    del cand
+    nd, cd = d["next_due"], d["cur_due"]
+    upcoming = nd.where(nd.notna(), cd.where(cd >= rd))
+    d["Next EMI due date"] = upcoming
+    d["Days to next due"] = (upcoming - rd).dt.days
+    d["Arrears % POS"] = pd.Series(np.where(d["pos"] > 0, d["tarr"] / d["pos"].replace(0, np.nan), 0.0), index=idx).fillna(0)
+    d["POS % Loan"] = pd.Series(np.where(d["loan"] > 0, d["pos"] / d["loan"].replace(0, np.nan), 0.0), index=idx).fillna(0)
+
+    # ---------------- early-warning flags
+    ht = _cmap(d["product"], P["high_ticket"], P["high_ticket_default"])
+    ew = {"ew1": (d["mob"] <= P["first_emi_mob"]) & (d["dpd"] > 0),
+          "ew2": (d["mob"] >= d["tenure"]) & (d["pos"] > 0) & d["tenure"].notna(),
+          "ew3": pd.Series((wrank >= 1) & (crank >= 1), index=idx),
+          "ew4": pd.Series(crank >= 1, index=idx) & (d["pos"] >= ht),
+          "ew5": pd.Series(crank == 0, index=idx) & (d["Days since last paid"] > P["stale_days"])}
+    bits = np.zeros(len(d), dtype=np.int64)
+    for b, (k, _, _) in enumerate(EW_FLAGS):
+        d[k] = (ew[k].to_numpy() & act).astype(np.int8)
+        bits += d[k].to_numpy().astype(np.int64) << b
+    d["EW flag count"] = d[[k for k, _, _ in EW_FLAGS]].sum(axis=1).astype(np.int8)
+    d["Early-warning flags"] = pd.Categorical.from_codes(bits, [" ".join(lab for b, (_, lab, _) in enumerate(EW_FLAGS) if m >> b & 1) for m in range(1 << len(EW_FLAGS))])
+
+    # ---------------- component scores (0-100) - accumulated one at a time (no big temporary table)
+    wv = np.array([P["weights"][k] for k, _ in COMPONENTS], dtype=float); wv = wv / wv.sum()
+    wmap = {k: wv[i] for i, (k, _) in enumerate(COMPONENTS)}
+    base = np.zeros(len(d))
+
+    def comp(k, arr):
+        nonlocal base
+        arr = np.asarray(arr, dtype=float) * act
+        base += wmap[k] * arr
+        d[k] = np.round(arr, 1).astype(np.float32)
+
+    comp("s_dpd", np.clip(f64("dpd") / P["max_dpd"] * 100, 0, 100))
+    comp("s_roll", np.where((crank == 0) & (d["roll_final"] == "Stable").to_numpy(), 0, _cmap(d["roll_final"], P["roll_scores"], 0).to_numpy()))
+    comp("s_arr", np.clip(f64("Arrears % POS") / P["arr_cap"] * 100, 0, 100))
+    comp("s_emi", d["EMIs in arrears"].astype(int).map(P["emi_scores"]).fillna(0).to_numpy())
+    comp("s_late", np.clip(f64("Last payment lateness (days)") / P["late_cap"] * 100, 0, 100))
+    comp("s_rec", np.clip(np.maximum(0, f64("Days since last paid") - P["grace"]) / max(1, P["rec_cap"] - P["grace"]) * 100, 0, 100))
+    comp("s_npa", _cmap(d["wnpa"], P["npa_sev"], 0).to_numpy() / max(1, max(P["npa_sev"].values())) * 100)
+    comp("s_mob", _mob_score(f64("mob"), P["mob_curve"]))
+    comp("s_sch", _cmap(d["scheme"], P["scheme_pts"], P["scheme_default"]).to_numpy())
+    comp("s_out", np.clip(f64("POS % Loan") * 100, 0, 100))
+    comp("s_ew", np.clip(d["EW flag count"].to_numpy(dtype=float) * P["ew_points"], 0, 100))
+    floors = np.array([P["floors"]["Current"], P["floors"]["1-30"], P["floors"]["31-60"]], dtype=float)[crank]
+    final = np.where(act, np.round(floors + (100 - floors) * base / 100, 1), 0.0)
+    tiers = sorted(P["tiers"], key=lambda t: t[0])
+    lows = np.array([t[0] for t in tiers], dtype=float)
+    tier_idx = np.clip(np.searchsorted(lows, final, side="right") - 1, 0, len(tiers) - 1)
+    tcode = np.where(act, tier_idx, len(tiers))
+    d["Base risk score"] = np.round(base, 1).astype(np.float32)
+    d["Score floor"] = np.where(act, floors, 0).astype(np.float32)
+    d["FINAL RISK SCORE"] = final
+    d["Risk tier"] = pd.Categorical.from_codes(tcode, [t[1] for t in tiers] + ["n/a"])
+    d["Collection action"] = _cat([t[2] for t in tiers] + [P.get("na_action", "Account closed")], tcode)
+    SEG3 = [SEGMENT[b] for b in BUCKETS]
+    d["Segment"] = pd.Categorical.from_codes(np.where(act, crank, 3 + scope_code), SEG3 + SCOPE_LABELS)
+    d["Bad loan flag"] = (act & (crank == 2)).astype(np.int8)
+    d["Active flag"] = act.astype(np.int8)
+    del base
+
+    # ---------------- roll-rate matrices
+    use_proj = str(P["flow_basis"]).startswith("Projected")
+    if use_proj:
+        pk = _cmap(d["proj_bucket"], RANK, -1).to_numpy().astype(int)
+        prank = np.where(pk >= 0, pk, crank)
+    else:
+        prank = crank
+    cnt = np.zeros((2, 3))
+    for i in range(2):
+        for j in range(3):
+            cnt[i, j] = ((wrank == i) & (prank == j) & act).sum()
+    rowsum = cnt.sum(axis=1)
+    pct = np.zeros((2, 3)); fb_used = [False, False]
+    fb = [[1 - P["fallback_flow"][0], P["fallback_flow"][0], 0.0], [0.02, 1 - 0.02 - P["fallback_flow"][1], P["fallback_flow"][1]]]
+    for i in range(2):
+        if rowsum[i] > 0: pct[i] = cnt[i] / rowsum[i]
+        else: pct[i] = fb[i]; fb_used[i] = True
+    s = P["scenarios"][P["scenario"]]
+    st, flow_used = _stress(pct, s, P)
+    flow_obs = np.array([pct[0, 1] + pct[0, 2], pct[1, 2], P["flow61"]])
+    avgF = np.array([final[act & (crank == i)].mean() if (act & (crank == i)).any() else 50.0 for i in range(3)])
+    mult = np.clip(1 + P["tilt"] * (final - avgF[crank]) / 10, P["mult_min"], P["mult_max"])
+    prob = np.where(act, np.minimum(P["pcap"], flow_used[crank] * mult), 0.0)
+    d["Prob multiplier"] = np.where(act, mult, 0.0)
+    d["Roll-forward probability"] = np.round(prob, 4)
+    d["POS at risk"] = np.round(d["pos"] * prob, 0)
+    d["Priority index"] = np.where(act, np.round(final / 100 * d["pos"], 2) if P["queue_basis"] == "Score x POS" else d["POS at risk"], 0.0)
+    dtn = d["Days to next due"].to_numpy(dtype=float)
+    d["Pre-due alert"] = pd.Categorical.from_codes((act & (dtn >= 0) & (dtn <= P["pre_due_days"]) & (final >= P["pre_due_min"])).astype(int), ["", "Call now"])
+
+    # POS-weighted flow
+    posw = []
+    for i in range(2):
+        m = act & (wrank == i)
+        posw.append({"Bucket (was)": BUCKETS[i], "POS that flowed (₹)": d.loc[m & (crank > i), "pos"].sum(),
+                     "Total Was POS (₹)": d.loc[m, "wpos"].sum()})
+    posw = pd.DataFrame(posw); posw["POS flow rate"] = np.where(posw["Total Was POS (₹)"] > 0, posw["POS that flowed (₹)"] / posw["Total Was POS (₹)"].replace(0, np.nan), 0)
+
+    roll = {
+        "counts": pd.DataFrame(cnt.astype(int), index=[f"Was {b}" for b in BUCKETS[:2]], columns=[f"Is {b}" for b in BUCKETS]),
+        "pct": pd.DataFrame(pct, index=[f"Was {b}" for b in BUCKETS[:2]], columns=[f"Is {b}" for b in BUCKETS]),
+        "stressed": pd.DataFrame(st, index=[f"Was {b}" for b in BUCKETS[:2]], columns=[f"Is {b}" for b in BUCKETS]),
+        "flow": pd.DataFrame({"Bucket": BUCKETS, "Observed flow rate": flow_obs, "Scenario flow rate (USED)": flow_used,
+                              "Avg final score": avgF,
+                              "Basis": ["Observed", "Observed", "Assumed (no Was=31-60 in range)"]}),
+        "posflow": posw, "scenario": P["scenario"], "stress": s, "fallback_used": fb_used, "basis": P["flow_basis"],
+    }
+    del mult, prob, final, floors
+    trim_memory()
+    return finalize(d, P, rd, roll)
+
+
+# ----------------------------------------------------------------------------- summaries
+METRICS = ["Active accounts", "POS (₹)", "1-30 accounts", "Bad accounts", "Bad rate (accts)", "1-30 rate",
+           "Bad POS (₹)", "Bad POS %", "Avg risk score", "POS at risk (₹)", "Critical accounts"]
+GEO_LABELS = {"zone": "Zone", "state": "State", "cluster": "Cluster", "branch": "Branch", "fo": "Field Officer ID"}
+# table -> (grouping keys, location attributes shown next to it, in display order)
+GEO_SPEC = {"State": (["state"], ["zone"]), "Zone": (["zone"], []), "Cluster": (["zone", "cluster"], ["state"]),
+            "Branch": (["zone", "cluster", "branch"], ["state"]), "Field officer": (["fo"], ["branch", "cluster", "zone", "state"])}
+GEO_COLS = {"State": ["State", "Zone"], "Zone": ["Zone"], "Cluster": ["Cluster", "Zone", "State"],
+            "Branch": ["Branch", "Cluster", "Zone", "State"], "Field officer": ["Field Officer ID", "Branch", "Cluster", "Zone", "State"]}
+
+
+def _grp(a, by, top_tier, attrs=()):
+    """Vectorised risk table. by = grouping column(s); attrs = location columns attached by 'most accounts' rule."""
+    by = list(by)
+    tmp = a[by].copy()
+    tmp["n"] = 1; tmp["pos"] = a["pos"].to_numpy(); tmp["w130"] = (a["bucket"] == "1-30").to_numpy().astype(np.int32)
+    tmp["bad"] = a["Bad loan flag"].to_numpy().astype(np.int32); tmp["badpos"] = a["pos"].to_numpy() * tmp["bad"]
+    tmp["score"] = a["FINAL RISK SCORE"].to_numpy(); tmp["par"] = a["POS at risk"].to_numpy()
+    tmp["crit"] = (a["Risk tier"] == top_tier).to_numpy().astype(np.int32)
+    g = tmp.groupby(by, sort=False, observed=True).sum()
+    t = pd.DataFrame({"Active accounts": g["n"], "POS (₹)": g["pos"], "1-30 accounts": g["w130"], "Bad accounts": g["bad"],
+                      "Bad POS (₹)": g["badpos"], "Avg risk score": g["score"] / g["n"], "POS at risk (₹)": g["par"], "Critical accounts": g["crit"]})
+    t["Bad rate (accts)"] = t["Bad accounts"] / t["Active accounts"]
+    t["1-30 rate"] = t["1-30 accounts"] / t["Active accounts"]
+    t["Bad POS %"] = np.where(t["POS (₹)"] > 0, t["Bad POS (₹)"] / t["POS (₹)"].replace(0, np.nan), 0)
+    t = t[METRICS]
+    if attrs:
+        c = a.groupby(by + list(attrs), sort=False, observed=True).size().rename("n").reset_index()
+        c = c.sort_values("n", ascending=False, kind="stable").drop_duplicates(by).set_index(by)[list(attrs)]
+        t = c.join(t, how="right")
+    t = t.reset_index()
+    for c in by + list(attrs):
+        t[c] = t[c].astype(object)
+    return t
+
+
+def _geo_table(a, name, top_tier):
+    by, attrs = GEO_SPEC[name]
+    t = _grp(a, by, top_tier, attrs).rename(columns=GEO_LABELS)
+    return t[GEO_COLS[name] + METRICS].sort_values("Bad POS %", ascending=False).reset_index(drop=True)
+
+
+def finalize(d, P, rd, roll, act_arr=None):
+    amask = d["Active flag"].to_numpy() == 1
+    need = ["pos", "bucket", "Bad loan flag", "FINAL RISK SCORE", "POS at risk", "Risk tier", "tarr", "dpd", "mob", "roll_final", "product",
+            "scheme", "zone", "state", "cluster", "branch", "fo", "Segment", "Priority index"] + [k for k, _, _ in EW_FLAGS]
+    a = d.loc[amask, [c for c in need if c in d.columns]]
+    tot_pos = a["pos"].sum()
+    tier_names = [t[1] for t in sorted(P["tiers"], key=lambda t: t[0])]
+    top_tier = tier_names[-1]
+    badm = a["Bad loan flag"] == 1
+    k = {
+        "Report date": rd.date(), "Total accounts in file": len(d), "Active in scope": len(a),
+        "Closed": int((d["Scope"] == "Closed").sum()), "Written off": int((d["Scope"] == "Written off").sum()),
+        "Out of scope / other": int(d["Scope"].isin(["Out of scope - Current bucket", "Out of scope - Was bucket", "Other status"]).sum()),
+        "Total POS (₹)": tot_pos,
+        "Bad loans (#)": int(badm.sum()),
+        "Bad loan POS (₹)": a.loc[badm, "pos"].sum(),
+        "Bad loan % of POS": (a.loc[badm, "pos"].sum() / tot_pos) if tot_pos else 0,
+        "1-30 accounts": int((a["bucket"] == "1-30").sum()),
+        "1-30 % of POS": (a.loc[a["bucket"] == "1-30", "pos"].sum() / tot_pos) if tot_pos else 0,
+        "POS-weighted avg risk score": (np.average(a["FINAL RISK SCORE"], weights=a["pos"]) if tot_pos else 0),
+        "POS at risk next month (₹)": a["POS at risk"].sum(),
+        "Critical tier (#)": int((a["Risk tier"] == top_tier).sum()),
+    }
+    T = {}
+    rows = []
+    for b in BUCKETS:
+        x = a[a["bucket"] == b]
+        rows.append({"Bucket": b, "Segment": SEGMENT[b], "Accounts": len(x), "% accounts": len(x) / max(1, len(a)),
+                     "POS (₹)": x["pos"].sum(), "% POS": x["pos"].sum() / tot_pos if tot_pos else 0,
+                     "Total arrears (₹)": x["tarr"].sum(), "Avg DPD": x["dpd"].mean() if len(x) else 0,
+                     "Avg risk score": x["FINAL RISK SCORE"].mean() if len(x) else 0, "POS at risk (₹)": x["POS at risk"].sum()})
+    T["Bucket"] = pd.DataFrame(rows)
+    tb = pd.crosstab(a["Risk tier"], a["bucket"]).reindex(index=tier_names, columns=BUCKETS, fill_value=0)
+    tb["Total"] = tb.sum(axis=1)
+    tb["POS (₹)"] = a.groupby("Risk tier", observed=True)["pos"].sum().reindex(tier_names).fillna(0)
+    tb["POS at risk (₹)"] = a.groupby("Risk tier", observed=True)["POS at risk"].sum().reindex(tier_names).fillna(0)
+    tb["% POS"] = tb["POS (₹)"] / tot_pos if tot_pos else 0
+    T["Tier x bucket"] = tb.reset_index()
+    T["Product"] = _grp(a, ["product"], top_tier).rename(columns={"product": "Product"}).sort_values("Product").reset_index(drop=True)
+    sch = _grp(a, ["scheme"], top_tier).rename(columns={"scheme": "Scheme"}).sort_values("Scheme").reset_index(drop=True)
+    pm = a.drop_duplicates("scheme")[["scheme", "product"]]
+    sch.insert(1, "Product", sch["Scheme"].map(dict(zip(pm["scheme"].astype(str), pm["product"].astype(str)))))
+    sch["Assumed scheme pts"] = sch["Scheme"].map(P["scheme_pts"]).fillna(P["scheme_default"])
+    T["Scheme"] = sch
+    for nm in ["State", "Zone", "Cluster", "Branch"]:
+        T[nm] = _geo_table(a, nm, top_tier)
+    if "fo" in a and (a["fo"] != "").any():
+        T["Field officer"] = _geo_table(a[a["fo"] != ""], "Field officer", top_tier)
+    rs = []
+    for stn in ["Flow", "Stable", "Roll back"]:
+        x = a[a["roll_final"] == stn]
+        rs.append({"Roll status": stn, "Accounts": len(x), "% accounts": len(x) / max(1, len(a)), "POS (₹)": x["pos"].sum(), "Total arrears (₹)": x["tarr"].sum()})
+    T["Roll status"] = pd.DataFrame(rs)
+    mb = pd.cut(a["mob"], [-1, 3, 6, 12, 24, 36, 1000], labels=["1-3", "4-6", "7-12", "13-24", "25-36", "37+"])
+    g = a.groupby(mb, observed=False)
+    T["MOB band"] = pd.DataFrame({"Active accounts": g.size(), "POS (₹)": g["pos"].sum(), "Bad accounts": g["Bad loan flag"].sum(),
+                                  "Avg risk score": g["FINAL RISK SCORE"].mean()}).reset_index().rename(columns={"mob": "MOB band"})
+    T["MOB band"]["Bad rate (accts)"] = T["MOB band"]["Bad accounts"] / T["MOB band"]["Active accounts"].replace(0, np.nan)
+    ewr = []
+    for kk, lab, desc in EW_FLAGS:
+        x = a[a[kk] == 1]
+        ewr.append({"Flag": desc, "Accounts flagged": len(x), "% of active": len(x) / max(1, len(a)), "Of which bad": int(x["Bad loan flag"].sum()),
+                    "Of which 1-30": int((x["bucket"] == "1-30").sum()), "Flagged but Current": int((x["bucket"] == "Current").sum()),
+                    "Avg risk score": x["FINAL RISK SCORE"].mean() if len(x) else 0})
+    T["Early warning"] = pd.DataFrame(ewr)
+
+    # priority queues (top-N per segment; no full sort of 1M rows)
+    Q = {}
+    cols = ["acct", "state", "zone", "cluster", "branch", "fo", "cust_name", "mobile", "product", "scheme", "bucket", "dpd", "pos", "tarr",
+            "EMIs in arrears", "roll_final", "FINAL RISK SCORE", "Risk tier", "Roll-forward probability", "POS at risk",
+            "Early-warning flags", "Days since last paid", "Next EMI due date", "Pre-due alert", "Collection action"]
+    cols = [c for c in cols if c in d.columns]
+    for seg in SEGMENT_ORDER:
+        top = a.loc[a["Segment"] == seg, "Priority index"].nlargest(P["queue_n"])
+        Q[seg] = d.loc[top.index, cols]
+
+    # data-quality
+    dq = []
+    def add(name, n, note=""): dq.append({"Check": name, "Count": int(n), "Status": "OK" if n == 0 else "REVIEW", "Note": note})
+    inact = d.loc[amask, ["bucket", "dpd", "tarr", "parr", "iarr", "lastpaid", "cur_due", "mob", "tenure", "pos", "wnpa", "scheme"]]
+    rr = d["roll"].isin(["Flow", "Stable", "Roll back"])
+    add("Roll Rate column differs from bucket-movement logic", (rr & (d["roll"].astype(object) != d["roll_derived"].astype(object)) & amask).sum(), "Given ROLL_Rates vs Was/Current bucket")
+    add("Roll Rate column blank / unrecognised (derived instead)", (~rr & amask).sum())
+    bad_dpd = ((inact["bucket"] == "Current") & (inact["dpd"] != 0)) | ((inact["bucket"] == "1-30") & ~inact["dpd"].between(1, 30)) | ((inact["bucket"] == "31-60") & ~inact["dpd"].between(31, 60))
+    add("Current DPD inconsistent with Current bucket", bad_dpd.sum())
+    add("Total arrears <> principal + interest arrears", ((inact["tarr"] - (inact["parr"].fillna(0) + inact["iarr"].fillna(0))).abs() > 0.5).sum())
+    add("Closed loans still showing POS > 0", ((d["Scope"] == "Closed") & (d["pos"] > 0)).sum())
+    add("Out of scope: Current bucket not Current/1-30/31-60 (active loans)", (d["Scope"] == "Out of scope - Current bucket").sum(), "Excluded from scoring - listed in the Not_Scored sheet")
+    add("Out of scope: Was bucket not Current/1-30 (active loans)", (d["Scope"] == "Out of scope - Was bucket").sum(), "Excluded from scoring")
+    add("Active loans with no Last Paid Date", (inact["lastpaid"].isna()).sum(), "Recency treated as maximum risk")
+    add("Active loans with no Current Month Due Date", (inact["cur_due"].isna()).sum(), "Due day estimated from first EMI date")
+    add("MOB >= Tenure with POS outstanding (past maturity)", ((inact["mob"] >= inact["tenure"]) & (inact["pos"] > 0)).sum(), "Raised as early-warning flag EW2")
+    add("Was-bucket row with no accounts (fallback flow rate used)", sum(roll["fallback_used"]))
+    seen = set(P["npa_sev"].keys())
+    add("Was NPA stage values not in severity table", (~inact["wnpa"].isin(seen)).sum(), "Treated as severity 0 - set them in Settings")
+    add("Schemes not in scheme-points table", (~inact["scheme"].isin(P["scheme_pts"].keys())).sum(), f"Default {P['scheme_default']} points used")
+    return {"df": d, "kpis": k, "tables": T, "queues": Q, "roll": roll, "dq": pd.DataFrame(dq), "params": P, "report_date": rd, "region": None}
+
+
+# ----------------------------------------------------------------------------- scenario analysis
+SENS_FACTORS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5]
+
+
+def scenario_analysis(res, sens=SENS_FACTORS):
+    """Compare every scenario (and a sensitivity grid of stress factors) side by side.
+    Probability multiplier per account does not depend on the scenario, so each scenario only changes the flow rates."""
+    d, P, R = res["df"], res["params"], res["roll"]
+    amask = d["Active flag"].to_numpy() == 1
+    crank = d["crank"].to_numpy().astype(int); pos = d["pos"].to_numpy(); mult = d["Prob multiplier"].to_numpy()
+    pct = R["pct"].to_numpy()
+    tot_pos = pos[amask].sum()
+
+    def run(s):
+        _, fu = _stress(pct, s, P)
+        prob = np.where(amask, np.minimum(P["pcap"], fu[crank] * mult), 0.0)
+        return fu, prob, np.round(pos * prob, 0)
+
+    names = list(P["scenarios"]); base_name = "Base" if "Base" in P["scenarios"] else names[0]
+    base_par = run(P["scenarios"][base_name])[2].sum()
+    rows, par_by = [], {}
+    for nm in names:
+        s = P["scenarios"][nm]; fu, prob, par = run(s); par_by[nm] = par
+        rows.append({"Scenario": nm, "Stress factor": s, "Flow Current → worse": fu[0], "Flow 1-30 → 31-60": fu[1], "Flow 31-60 → 61+": fu[2],
+                     "POS at risk (₹)": par.sum(), "…of which Current (₹)": par[crank == 0].sum(), "…of which 1-30 (₹)": par[crank == 1].sum(),
+                     "…of which 31-60 (₹)": par[crank == 2].sum(), "% of total POS": par.sum() / tot_pos if tot_pos else 0,
+                     f"Change vs {base_name} (₹)": par.sum() - base_par, f"Change vs {base_name} %": (par.sum() / base_par - 1) if base_par else 0,
+                     "Expected accounts rolling (#)": prob.sum()})
+    out = {"scenarios": pd.DataFrame(rows), "base": base_name, "selected": P["scenario"]}
+    srows = []
+    for f in sens:
+        fu, prob, par = run(f)
+        srows.append({"Stress factor": f, "POS at risk (₹)": par.sum(), "% of total POS": par.sum() / tot_pos if tot_pos else 0,
+                      f"Change vs {base_name} %": (par.sum() / base_par - 1) if base_par else 0, "Expected accounts rolling (#)": prob.sum()})
+    out["sensitivity"] = pd.DataFrame(srows)
+    for key, nm in [("zone", "Zone"), ("state", "State")]:
+        codes, uniq = pd.factorize(d[key][amask])
+        uniq = np.asarray(uniq, dtype=object)
+        tbl = pd.DataFrame({nm: uniq, "Active POS (₹)": np.bincount(codes, weights=pos[amask])})
+        if key == "state":
+            tbl.insert(1, "Zone", d.loc[amask, ["state", "zone"]].drop_duplicates("state").set_index("state")["zone"].reindex(uniq).to_numpy())
+        for sc in names:
+            tbl[sc] = np.bincount(codes, weights=par_by[sc][amask], minlength=len(uniq))
+        tbl[f"{P['scenario']} as % of POS"] = tbl[P["scenario"]] / tbl["Active POS (₹)"].replace(0, np.nan)
+        out["by_" + key] = tbl.sort_values(P["scenario"], ascending=False).reset_index(drop=True)
+    return out
+
+
+# ----------------------------------------------------------------------------- regions (for live Excel workbooks)
+def region_counts(d):
+    """Accounts per state with its zone - used to pick regional live workbooks."""
+    g = d.groupby("state", observed=True).agg(accounts=("acct", "size"), zone=("zone", lambda x: x.value_counts().index[0]))
+    return g.sort_values("accounts", ascending=False)
+
+
+def plan_chunks(d, max_rows, level="state"):
+    """Split the portfolio into workbook-sized chunks: whole States (or Zones) where they fit, otherwise
+    split by cluster/branch. Returns (chunk_id array aligned to d, labels list)."""
+    keys = [level, "cluster", "branch"]
+    gid = d.groupby(keys, sort=True, observed=True).ngroup().to_numpy()
+    sizes = np.bincount(gid)
+    first = d.groupby(keys, sort=True, observed=True).head(1).drop_duplicates(keys).sort_values(keys)
+    tops = first[level].to_numpy()
+    chunk_of = np.zeros(len(sizes), dtype=int); labels, cur, cur_rows, cur_top = [], -1, 0, None
+    parts = {}
+    for g_, top in enumerate(tops):
+        if top != cur_top or cur_rows + sizes[g_] > max_rows:
+            cur += 1; cur_rows = 0; cur_top = top; parts.setdefault(top, []).append(cur)
+        chunk_of[g_] = cur; cur_rows += sizes[g_]
+    labels = [None] * (cur + 1)
+    for top, ids in parts.items():
+        for n, c in enumerate(ids, 1):
+            labels[c] = str(top) if len(ids) == 1 else f"{top} (part {n} of {len(ids)})"
+    return chunk_of[gid], labels
+
+
+def subset_result(res, mask, label=None):
+    """Result object for a region: its own tables/KPIs/queues, but the portfolio-wide roll rates and probabilities."""
+    d_sub = res["df"].loc[mask].reset_index(drop=True)
+    r = finalize(d_sub, res["params"], res["report_date"], res["roll"])
+    r["region"] = label
+    return r
+
+
+# ----------------------------------------------------------------------------- Excel report
+MODEL_COLS = [  # (column, header, group, width, fmt)
+    ("acct", "AccountID", "id", 17, None), ("client", "CLIENTID", "id", 14, None), ("zone", "Zone", "id", 11, None), ("state", "State", "id", 11, None),
+    ("cluster", "Cluster", "id", 14, None), ("branch", "Branch", "id", 16, None), ("center_name", "Center Name", "id", 18, None),
+    ("fo", "Field Officer ID", "id", 12, None), ("cust_name", "Customer Name", "id", 20, None), ("mobile", "Mobile", "id", 13, None),
+    ("product", "Product", "loan", 9, None), ("scheme", "Scheme", "loan", 9, None), ("disb_date", "Disbursal Date", "loan", 12, "date"),
+    ("loan", "Loan Amount", "loan", 11, "inr"), ("tenure", "Tenure", "loan", 8, "int"), ("mob", "MOB", "loan", 6, "int"),
+    ("emi", "EMI", "loan", 9, "inr"), ("pos", "Current POS", "loan", 12, "inr"), ("wpos", "Was POS", "loan", 12, "inr"),
+    ("bucket", "Current Bucket", "dq", 10, None), ("dpd", "Current DPD", "dq", 8, "int"), ("wbucket", "Was Bucket", "dq", 10, None),
+    ("wnpa", "Was NPA Stage", "dq", 9, None), ("roll_final", "Roll Rate", "dq", 10, None), ("proj_bucket", "Projected Bucket", "dq", 11, None),
+    ("tarr", "Total Arrears", "dq", 11, "inr"), ("EMIs in arrears", "EMIs In Arrears", "dq", 9, "int"), ("Arrears % POS", "Arrears % POS", "dq", 9, "pct"),
+    ("lastpaid", "Last Paid Date", "pay", 12, "date"), ("Days since last paid", "Days Since Paid", "pay", 9, "int"),
+    ("Last payment lateness (days)", "Last Pmt Lateness (days)", "pay", 10, "int"), ("cur_due", "Current Month Due Date", "pay", 12, "date"),
+    ("Next EMI due date", "Next EMI Due", "pay", 12, "date"), ("Days to next due", "Days To Next Due", "pay", 9, "int"),
+    ("Early-warning flags", "Early-Warning Flags", "ew", 24, None), ("EW flag count", "EW Count", "ew", 7, "int"),
+] + [(k, n, "score", 10, "dec") for k, n in COMPONENTS] + [
+    ("Base risk score", "Base Risk Score", "res", 9, "dec"), ("Score floor", "Score Floor", "res", 8, "int"),
+    ("FINAL RISK SCORE", "FINAL RISK SCORE", "res", 11, "dec"), ("Risk tier", "Risk Tier", "res", 10, None), ("Segment", "Segment", "res", 14, None),
+    ("Roll-forward probability", "Roll-Fwd Probability", "res", 11, "pct"), ("POS at risk", "POS At Risk (₹)", "res", 12, "inr"),
+    ("Priority index", "Priority Index", "res", 12, "inr"), ("Pre-due alert", "Pre-Due Alert", "res", 10, None),
+    ("Collection action", "Collection Action", "res", 52, None), ("Scope", "Scope", "res", 24, None)]
