@@ -39,8 +39,8 @@ streamlit run app.py
 1. Push this folder to GitHub (`app.py` at the repo root).
 2. share.streamlit.io → **Create app** → pick the repo, branch `main`, main file `app.py`.
 
-**Capacity (measured at 1,000,000 accounts):** about **0.9 GB peak** while scoring, settling to about **0.55 GB** afterwards. Streamlit's free tier allows up to about 2.7 GB per app (older docs said 1 GB), so all-India runs now fit. Building a regional Excel adds roughly 0.3 GB while it runs.
-Tip: upload **Parquet** instead of CSV - a 1M-row CSV is ~300 MB and Streamlit keeps the uploaded file in RAM, while the same data as Parquet is ~60 MB. Convert once with `python convert_to_parquet.py base_data.csv`. CSV/Parquet stream in chunks; Excel uploads are fine up to ~200,000 rows.
+**Capacity (measured at 1,000,000 accounts):** about **0.8 GB peak** while processing, settling to about **0.6 GB** afterwards - on top of the uploaded file, which Streamlit keeps in RAM (~0.3 GB for a 1M-row CSV, ~60 MB as Parquet). CSV/Parquet uploads are read in chunks twice: once on upload to build the small profile in the sidebar, once on **Generate model**, which scores chunk by chunk and compiles straight into the final table - the accounts are never held in two forms at once. Streamlit's free tier allows up to about 2.7 GB per app (older docs said 1 GB), so multi-million-row all-India runs fit. Building a regional Excel adds roughly 0.3 GB while it runs.
+Tip: upload **Parquet** instead of CSV - a 1M-row CSV is ~300 MB and Streamlit keeps the uploaded file in RAM, while the same data as Parquet is ~60 MB. Convert once with `python convert_to_parquet.py base_data.csv`. Excel uploads are read whole and are fine up to ~200,000 rows.
 
 > ⚠️ The data contains customer names and mobile numbers. Never commit data files (the `.gitignore` blocks `.xlsx/.csv`) and make the deployed app **private**.
 

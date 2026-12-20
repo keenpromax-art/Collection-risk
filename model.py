@@ -426,9 +426,9 @@ def _cat(labels, idx):
     return pd.Categorical.from_codes(remap[np.asarray(idx, dtype=int)], uniq)
 
 
-def run_model(d_in: pd.DataFrame, P: dict):
-    d = d_in.copy(deep=False)                       # shares the input columns; only new columns are added
-    rd = pd.Timestamp(P["report_date"] or detect_report_date(d))
+def _score(d, P, rd):
+    """Per-account scoring: scope, roll direction, payment features, early-warning flags,
+    component scores, final score, tier, action and segment. Adds the columns to d."""
     idx = d.index
 
     # ---------------- scope (integer codes -> shared label objects, cheap at 1M rows)
@@ -524,18 +524,36 @@ def run_model(d_in: pd.DataFrame, P: dict):
     d["Bad loan flag"] = (act & (crank == 2)).astype(np.int8)
     d["Active flag"] = act.astype(np.int8)
     del base
+    return d
 
-    # ---------------- roll-rate matrices
-    use_proj = str(P["flow_basis"]).startswith("Projected")
-    if use_proj:
+
+def _counts(d):
+    """Active mask, current / was bucket ranks and final scores as plain arrays."""
+    act = d["Active flag"].to_numpy() == 1
+    crank = d["crank"].to_numpy().astype(int)
+    wrank = d["wrank"].to_numpy().astype(int)
+    return act, crank, wrank, d["FINAL RISK SCORE"].to_numpy()
+
+
+def _roll_add(acc, d, P):
+    """Add one frame's roll counts and per-bucket score sums to acc = [cnt, score_sum, score_n]."""
+    act, crank, wrank, final = _counts(d)
+    prank = crank
+    if str(P["flow_basis"]).startswith("Projected"):
         pk = _cmap(d["proj_bucket"], RANK, -1).to_numpy().astype(int)
         prank = np.where(pk >= 0, pk, crank)
-    else:
-        prank = crank
-    cnt = np.zeros((2, 3))
     for i in range(2):
         for j in range(3):
-            cnt[i, j] = ((wrank == i) & (prank == j) & act).sum()
+            acc[0][i, j] += ((wrank == i) & (prank == j) & act).sum()
+    for i in range(3):
+        m = act & (crank == i)
+        acc[1][i] += final[m].sum()
+        acc[2][i] += m.sum()
+
+
+def _roll_stats(acc, P):
+    """Observed / stressed roll matrices, flow rates and average final score per current bucket."""
+    cnt, ssum, scnt = acc
     rowsum = cnt.sum(axis=1)
     pct = np.zeros((2, 3)); fb_used = [False, False]
     fb = [[1 - P["fallback_flow"][0], P["fallback_flow"][0], 0.0], [0.02, 1 - 0.02 - P["fallback_flow"][1], P["fallback_flow"][1]]]
@@ -545,7 +563,13 @@ def run_model(d_in: pd.DataFrame, P: dict):
     s = P["scenarios"][P["scenario"]]
     st, flow_used = _stress(pct, s, P)
     flow_obs = np.array([pct[0, 1] + pct[0, 2], pct[1, 2], P["flow61"]])
-    avgF = np.array([final[act & (crank == i)].mean() if (act & (crank == i)).any() else 50.0 for i in range(3)])
+    avgF = np.where(scnt > 0, ssum / np.maximum(scnt, 1), 50.0)
+    return {"cnt": cnt, "pct": pct, "st": st, "flow_used": flow_used, "flow_obs": flow_obs, "avgF": avgF, "s": s, "fb_used": fb_used}
+
+
+def _prob_fields(d, P, flow_used, avgF):
+    """Multiplier, roll-forward probability, POS at risk, priority index and pre-due alert."""
+    act, crank, _, final = _counts(d)
     mult = np.clip(1 + P["tilt"] * (final - avgF[crank]) / 10, P["mult_min"], P["mult_max"])
     prob = np.where(act, np.minimum(P["pcap"], flow_used[crank] * mult), 0.0)
     d["Prob multiplier"] = np.where(act, mult, 0.0)
@@ -555,24 +579,36 @@ def run_model(d_in: pd.DataFrame, P: dict):
     dtn = d["Days to next due"].to_numpy(dtype=float)
     d["Pre-due alert"] = pd.Categorical.from_codes((act & (dtn >= 0) & (dtn <= P["pre_due_days"]) & (final >= P["pre_due_min"])).astype(int), ["", "Call now"])
 
-    # POS-weighted flow
+
+def _roll_dict(d, P, R):
+    """The roll-rate result block (matrices, flow table, POS-weighted flow)."""
+    act, crank, wrank, _ = _counts(d)
     posw = []
     for i in range(2):
         m = act & (wrank == i)
         posw.append({"Bucket (was)": BUCKETS[i], "POS that flowed (₹)": d.loc[m & (crank > i), "pos"].sum(),
                      "Total Was POS (₹)": d.loc[m, "wpos"].sum()})
     posw = pd.DataFrame(posw); posw["POS flow rate"] = np.where(posw["Total Was POS (₹)"] > 0, posw["POS that flowed (₹)"] / posw["Total Was POS (₹)"].replace(0, np.nan), 0)
-
-    roll = {
-        "counts": pd.DataFrame(cnt.astype(int), index=[f"Was {b}" for b in BUCKETS[:2]], columns=[f"Is {b}" for b in BUCKETS]),
-        "pct": pd.DataFrame(pct, index=[f"Was {b}" for b in BUCKETS[:2]], columns=[f"Is {b}" for b in BUCKETS]),
-        "stressed": pd.DataFrame(st, index=[f"Was {b}" for b in BUCKETS[:2]], columns=[f"Is {b}" for b in BUCKETS]),
-        "flow": pd.DataFrame({"Bucket": BUCKETS, "Observed flow rate": flow_obs, "Scenario flow rate (USED)": flow_used,
-                              "Avg final score": avgF,
+    return {
+        "counts": pd.DataFrame(R["cnt"].astype(int), index=[f"Was {b}" for b in BUCKETS[:2]], columns=[f"Is {b}" for b in BUCKETS]),
+        "pct": pd.DataFrame(R["pct"], index=[f"Was {b}" for b in BUCKETS[:2]], columns=[f"Is {b}" for b in BUCKETS]),
+        "stressed": pd.DataFrame(R["st"], index=[f"Was {b}" for b in BUCKETS[:2]], columns=[f"Is {b}" for b in BUCKETS]),
+        "flow": pd.DataFrame({"Bucket": BUCKETS, "Observed flow rate": R["flow_obs"], "Scenario flow rate (USED)": R["flow_used"],
+                              "Avg final score": R["avgF"],
                               "Basis": ["Observed", "Observed", "Assumed (no Was=31-60 in range)"]}),
-        "posflow": posw, "scenario": P["scenario"], "stress": s, "fallback_used": fb_used, "basis": P["flow_basis"],
+        "posflow": posw, "scenario": P["scenario"], "stress": R["s"], "fallback_used": R["fb_used"], "basis": P["flow_basis"],
     }
-    del mult, prob, final, floors
+
+
+def run_model(d_in: pd.DataFrame, P: dict):
+    d = d_in.copy(deep=False)                       # shares the input columns; only new columns are added
+    rd = pd.Timestamp(P["report_date"] or detect_report_date(d))
+    _score(d, P, rd)
+    acc = [np.zeros((2, 3)), np.zeros(3), np.zeros(3)]
+    _roll_add(acc, d, P)
+    R = _roll_stats(acc, P)
+    _prob_fields(d, P, R["flow_used"], R["avgF"])
+    roll = _roll_dict(d, P, R)
     trim_memory()
     return finalize(d, P, rd, roll)
 
@@ -716,6 +752,166 @@ def finalize(d, P, rd, roll, act_arr=None):
     add("Was NPA stage values not in severity table", (~inact["wnpa"].isin(seen)).sum(), "Treated as severity 0 - set them in Settings")
     add("Schemes not in scheme-points table", (~inact["scheme"].isin(P["scheme_pts"].keys())).sum(), f"Default {P['scheme_default']} points used")
     return {"df": d, "kpis": k, "tables": T, "queues": Q, "roll": roll, "dq": pd.DataFrame(dq), "params": P, "report_date": rd, "region": None}
+
+
+# ----------------------------------------------------------------------------- streaming pipeline (big files)
+CHUNK_ROWS = 50_000          # rows per read chunk - the raw CSV chunk is the biggest transient, so keep it small
+
+
+def profile_of(d):
+    """The small pre-run profile (settings screen / data check) from an already-loaded frame."""
+    return {"rows": len(d), "rows_in": len(d), "mask": None, "cats": {},
+            "report_date": detect_report_date(d),
+            "status_mix": d["status"].astype(object).value_counts(),
+            "bucket_mix": d["bucket"].astype(object).fillna("(blank)").value_counts(),
+            "npa_stages": sorted(d["wnpa"].unique()),
+            "schemes": d[["scheme", "product"]].drop_duplicates("scheme").sort_values("scheme").reset_index(drop=True)}
+
+
+def profile_source(source, filename, chunk_rows=CHUNK_ROWS, progress=None):
+    """Stream a CSV / Parquet file once and return (profile, info) without keeping the accounts.
+    The profile carries what the settings screen and data check need, plus the duplicate-row mask
+    and the global category labels that run_source() compiles into. Returns (None, None) for Excel."""
+    cols = peek_columns(source, filename)
+    if cols is None:
+        return None, None
+    mapping = map_columns(cols)
+    info = _new_info(mapping)
+    if info["missing_required"]:
+        return None, info
+    cats, status_c, bucket_c, stages, schemes = {}, {}, {}, {}, {}
+    hashes, nonblank = [], []
+    max_date = pd.NaT
+    for raw in iter_raw(source, filename, list(mapping.values()), chunk_rows):
+        d, iss = _standardize(raw, mapping)
+        info["rows_in"] += len(raw)
+        for k, v in iss.items():
+            info["date_issues"][k] = info["date_issues"].get(k, 0) + v
+        for c in LOWCARD:
+            if c in d and isinstance(d[c].dtype, pd.CategoricalDtype):
+                reg = cats.setdefault(c, {})
+                for lab in d[c].cat.categories:
+                    reg.setdefault(lab, None)
+        for v, n in d["status"].value_counts().items():
+            status_c[v] = status_c.get(v, 0) + n
+        for v, n in d["bucket"].astype(object).fillna("(blank)").value_counts().items():
+            bucket_c[v] = bucket_c.get(v, 0) + n
+        for v in d["wnpa"].unique():
+            stages[v] = None
+        for s_, p_ in d[["scheme", "product"]].drop_duplicates().itertuples(index=False):
+            schemes.setdefault(str(s_), str(p_))
+        md = max(d["lastpaid"].max(), d["closed_date"].max())
+        if pd.notna(md) and (pd.isna(max_date) or md > max_date):
+            max_date = md
+        hashes.append(pd.util.hash_array(d["acct"].to_numpy(dtype=object)))
+        nonblank.append(d["acct"].to_numpy(dtype=object) != "")
+        if progress:
+            progress(info["rows_in"])
+    h = np.concatenate(hashes) if hashes else np.zeros(0, dtype=np.uint64)
+    nb = np.concatenate(nonblank) if nonblank else np.zeros(0, dtype=bool)
+    first = ~pd.Series(h).duplicated().to_numpy()     # shortcut: 64-bit hash, a collision would drop a unique account (~1 in 2^64)
+    mask = first & nb
+    info["dups_dropped"] = int((~first).sum())
+    prof = {"rows": int(mask.sum()), "rows_in": info["rows_in"], "mask": mask,
+            "cats": {c: list(reg) for c, reg in cats.items()},
+            "report_date": (max_date.date() if pd.notna(max_date) else dt.date.today()),
+            "status_mix": pd.Series(status_c).sort_values(ascending=False),
+            "bucket_mix": pd.Series(bucket_c).sort_values(ascending=False),
+            "npa_stages": sorted(stages),
+            "schemes": pd.DataFrame({"scheme": list(schemes), "product": list(schemes.values())}).sort_values("scheme").reset_index(drop=True)}
+    return prof, info
+
+
+def _codes_dtype(n_cats):
+    """The code dtype pandas itself would use for a categorical with n_cats labels."""
+    return np.int8 if n_cats < 2 ** 7 else (np.int16 if n_cats < 2 ** 15 else np.int32)
+
+
+def _allocate(d, cap, cats):
+    """One preallocated buffer per column, sized for the whole run (the compiled result)."""
+    out = {}
+    for c in d.columns:
+        s = d[c]
+        if isinstance(s.dtype, pd.CategoricalDtype):
+            labels = cats.get(c) or list(s.cat.categories)
+            out[c] = (pd.Index(labels), np.empty(cap, dtype=_codes_dtype(len(labels))))
+        elif isinstance(s.dtype, pd.StringDtype):     # Arrow-backed strings: keep the compact chunk arrays
+            out[c] = []
+        else:
+            out[c] = np.empty(cap, dtype=s.dtype)
+    return out
+
+
+def _fill(out, d, k0):
+    """Copy one scored chunk into the preallocated buffers at offset k0; returns the new offset."""
+    k1 = k0 + len(d)
+    for c in d.columns:
+        s = d[c]
+        ent = out[c]
+        if isinstance(ent, tuple):
+            gidx, arr = ent
+            codes = s.cat.codes.to_numpy()
+            pos = gidx.get_indexer(s.cat.categories).astype(arr.dtype)
+            m = codes >= 0
+            arr[k0:k1] = -1
+            if m.any():
+                arr[k0:k1][m] = pos[codes[m]]
+        elif isinstance(ent, list):
+            ent.append(s.array)
+        else:
+            ent[k0:k1] = s.to_numpy()
+    return k1
+
+
+def _assemble(out, used):
+    """Turn the filled buffers into the final frame (slices are views - no full copy)."""
+    data = {}
+    for c, ent in out.items():
+        if isinstance(ent, tuple):
+            gidx, arr = ent
+            data[c] = pd.Categorical.from_codes(arr[:used], gidx.tolist())
+        elif isinstance(ent, list):                 # one compact Arrow concat per string column
+            data[c] = pd.concat(map(pd.Series, ent), ignore_index=True)[:used]
+            ent.clear()
+        else:
+            data[c] = ent[:used]
+    return pd.DataFrame(data, copy=False)
+
+
+def run_source(source, filename, P, profile, chunk_rows=CHUNK_ROWS, progress=None):
+    """Streaming equivalent of load_and_standardize + run_model for CSV / Parquet files.
+    Reads the file once in chunks, scores each chunk and compiles the result into a
+    preallocated buffer, so only one chunk is held in memory on top of the result."""
+    mapping = map_columns(peek_columns(source, filename))
+    if profile["rows"] > LEAN_ROWS:
+        mapping = {k: v for k, v in mapping.items() if k not in ("client", "center_name")}
+    if P.get("report_date") is None:
+        P = {**P, "report_date": profile["report_date"]}
+    rd = pd.Timestamp(P["report_date"])
+    mask, cap = profile["mask"], int(profile["rows"])
+    out, used, off = None, 0, 0
+    for raw in iter_raw(source, filename, list(mapping.values()), chunk_rows):
+        d, _ = _standardize(raw, mapping)
+        m = mask[off:off + len(d)]; off += len(d)
+        d = d[m]
+        if not len(d):
+            continue
+        _score(d, P, rd)
+        if out is None:
+            out = _allocate(d, cap, profile["cats"])
+        used = _fill(out, d, used)
+        if progress:
+            progress(used)
+    if out is None:
+        raise ValueError("No accounts left after de-duplication - check the AccountID column.")
+    d = _assemble(out, used)
+    acc = [np.zeros((2, 3)), np.zeros(3), np.zeros(3)]
+    _roll_add(acc, d, P)
+    R = _roll_stats(acc, P)
+    _prob_fields(d, P, R["flow_used"], R["avgF"])
+    roll = _roll_dict(d, P, R)
+    trim_memory()
+    return finalize(d, P, rd, roll)
 
 
 # ----------------------------------------------------------------------------- scenario analysis

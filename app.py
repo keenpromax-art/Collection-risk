@@ -72,37 +72,49 @@ up = st.sidebar.file_uploader("Upload base-data file", type=["csv", "parquet", "
 demo = st.sidebar.checkbox("Use demo data instead (synthetic, all-India)", value=False)
 demo_n = st.sidebar.select_slider("Demo size (accounts)", [3_000, 20_000, 100_000, 300_000], value=3_000) if demo else 0
 
-std, info, source = None, None, None
+std, prof, info, source = None, None, None, None
 if up is not None:
     key = ("file", up.name, up.size)
     if st.session_state.get("data_key") != key:
         clear_results()
         slot = st.sidebar.empty()
-        with st.spinner(f"Reading {up.name} in chunks ..."):
-            std, info = model.load_and_standardize(up, up.name, progress=lambda n: slot.caption(f"Read {n:,} rows ..."))
+        if up.name.lower().endswith((".csv", ".txt", ".parquet")):
+            # big files: stream once into a small profile (no accounts kept), score chunk by chunk later
+            with st.spinner(f"Reading {up.name} in chunks ..."):
+                prof, info = model.profile_source(up, up.name, progress=lambda n: slot.caption(f"Read {n:,} rows ..."))
+            std = None
+        else:
+            with st.spinner(f"Reading {up.name} ..."):
+                std, info = model.load_and_standardize(up, up.name)
+            prof = model.profile_of(std) if std is not None else None
         slot.empty()
-        st.session_state.update(data_key=key, std=std, info=info)
+        st.session_state.update(data_key=key, std=std, info=info, prof=prof)
         model.trim_memory()
-    std, info, source = st.session_state.get("std"), st.session_state.get("info"), up.name
+    std, prof, info = st.session_state.get("std"), st.session_state.get("prof"), st.session_state.get("info")
+    source = up.name
 elif demo:
     key = ("demo", demo_n)
     if st.session_state.get("data_key") != key:
         clear_results()
         with st.spinner("Creating demo data ..."):
             std, info = load_demo(demo_n)
-        st.session_state.update(data_key=key, std=std, info=info)
-    std, info, source = st.session_state.get("std"), st.session_state.get("info"), f"demo data ({demo_n:,} accounts)"
+        prof = model.profile_of(std)
+        st.session_state.update(data_key=key, std=std, info=info, prof=prof)
+    std, prof, info = st.session_state.get("std"), st.session_state.get("prof"), st.session_state.get("info")
+    source = f"demo data ({demo_n:,} accounts)"
 else:
     if st.session_state.get("data_key") is not None:
-        clear_results(); st.session_state.pop("std", None); st.session_state.pop("info", None); st.session_state.pop("data_key", None)
+        clear_results()
+        for k in ("std", "info", "prof", "data_key"):
+            st.session_state.pop(k, None)
 
 P = model.default_params()
-if std is not None:
-    auto_date = model.detect_report_date(std)
+if prof is not None:
+    auto_date = prof["report_date"]
     P["report_date"] = st.sidebar.date_input("Report date (data as-of)", value=auto_date,
                                               help="Auto-detected from the latest Last Paid / Closed date. Change if your extract is as of another day.")
     st.sidebar.header("2. Settings (optional)")
-    sig = hashlib.md5((str(source) + str(len(std))).encode()).hexdigest()[:8]
+    sig = hashlib.md5((str(source) + str(prof["rows"])).encode()).hexdigest()[:8]
 
     with st.sidebar.expander("Scoring weights (auto-normalised to 100%)"):
         for k, n in model.COMPONENTS:
@@ -157,11 +169,11 @@ if std is not None:
         P["rec_cap"] = st.number_input("Recency cap (days)", 31, 365, P["rec_cap"], key="rcap")
 
     with st.sidebar.expander("NPA stage severity & scheme risk points"):
-        stages = sorted(std["wnpa"].unique())
+        stages = prof["npa_stages"]
         dfs = pd.DataFrame({"Was NPA stage": stages, "Severity (0-4)": [int(P["npa_sev"].get(s, 0)) for s in stages]})
         ed = st.data_editor(dfs, hide_index=True, disabled=["Was NPA stage"], key=f"npa_{sig}", width="stretch")
         P["npa_sev"] = dict(zip(ed["Was NPA stage"], ed["Severity (0-4)"]))
-        sc = std[["scheme", "product"]].drop_duplicates("scheme").sort_values("scheme")
+        sc = prof["schemes"]
         dsc = pd.DataFrame({"Scheme": sc["scheme"].values, "Product": sc["product"].values,
                             "Risk points (0-100)": [int(P["scheme_pts"].get(s, P["scheme_default"])) for s in sc["scheme"]]})
         es = st.data_editor(dsc, hide_index=True, disabled=["Scheme", "Product"], key=f"sch_{sig}", width="stretch")
@@ -176,7 +188,7 @@ if std is not None:
 st.title("Collection Risk Model")
 st.caption("Was bucket: Current / 1-30  →  Current bucket: Current / 1-30 / 31-60   |   Bad loan = 31-60   |   1-30 = watchlist   |   no past-month payment data needed")
 
-if std is None:
+if prof is None:
     if info is not None and info["missing_required"]:
         st.error("These required columns were not found in your file: " +
                  ", ".join(f"**{model.FRIENDLY.get(c, c)}**" for c in info["missing_required"]))
@@ -198,7 +210,7 @@ if std is None:
 # data loaded
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("Rows read", f"{info['rows_in']:,}")
-m2.metric("Accounts (after de-duplication)", f"{len(std):,}")
+m2.metric("Accounts (after de-duplication)", f"{prof['rows']:,}")
 m3.metric("Columns recognised", f"{len(info['mapping'])} / {len(model.ALIASES)}")
 m4.metric("Report date", f"{P['report_date']:%d-%b-%Y}")
 with st.expander("Data check - column mapping, missing columns, status mix"):
@@ -209,13 +221,13 @@ with st.expander("Data check - column mapping, missing columns, status mix"):
     c2.write("**Duplicate AccountIDs dropped:** " + str(info["dups_dropped"]))
     bad_dates = {k: v for k, v in info["date_issues"].items() if v}
     c2.write("**Unreadable dates:** " + (str(bad_dates) if bad_dates else "none"))
-    c2.write("**Status mix:**"); c2.dataframe(std["status"].astype(object).value_counts().rename_axis("STATUS").reset_index(name="Accounts"), hide_index=True)
-    c2.write("**Current bucket mix:**"); c2.dataframe(std["bucket"].astype(object).fillna("(blank)").value_counts().rename_axis("CURRENT_BUCKET").reset_index(name="Accounts"), hide_index=True)
+    c2.write("**Status mix:**"); c2.dataframe(prof["status_mix"].rename_axis("STATUS").reset_index(name="Accounts"), hide_index=True)
+    c2.write("**Current bucket mix:**"); c2.dataframe(prof["bucket_mix"].rename_axis("CURRENT_BUCKET").reset_index(name="Accounts"), hide_index=True)
 
 if st.button("🚀 Generate model", type="primary"):
     clear_results()
-    with st.spinner(f"Scoring {len(std):,} accounts ..."):
-        res = model.run_model(std, P)
+    with st.spinner(f"Scoring {prof['rows']:,} accounts ..."):
+        res = model.run_source(up, up.name, P, prof) if std is None else model.run_model(std, P)
         sa = model.scenario_analysis(res)
         model.trim_memory()
     st.session_state.update(res=res, sa=sa, info=info, generated=dt.datetime.now(), source=source, files={})
