@@ -17,6 +17,9 @@ import sample_data
 st.set_page_config(page_title="Collection Risk Model", page_icon="📉", layout="wide")
 
 TIER_COLORS = {"Critical": "#F8696B", "High": "#FFC000", "Moderate": "#FFEB84", "Low": "#C6E0B4"}
+CARD_CSS = """<style>
+.cr-title { font-size: 1.02rem; font-weight: 700; color: #1F3864; margin-bottom: .5rem; }
+</style>"""
 
 
 # ------------------------------------------------------------------ helpers
@@ -252,19 +255,16 @@ rdate = f"{res['report_date']:%Y%m%d}"
 st.caption(f"Source: {st.session_state['source']}  |  generated {st.session_state['generated']:%d-%b-%Y %H:%M}  |  scenario: **{PP['scenario']}**  |  roll basis: {PP['flow_basis']}")
 N = len(D)
 with st.expander("📥 Excel models & downloads", expanded=True):
+    st.markdown(CARD_CSS, unsafe_allow_html=True)
     xa, xb = st.columns(2)
-    with xa:
+    with xa, st.container(border=True):
         if N <= LIVE_MAX:
-            st.markdown("**Live Excel model**  \nOne workbook: Assumptions → Model → Summary, Roll rates, Scenario analysis, Customer lookup, State/Zone/Cluster/Branch/Field-officer tables, queues. "
-                        "Change a yellow cell on *Assumptions* and everything recalculates.")
-            st.caption(f"≈ {max(1, round(N / 30_000))}–{max(2, round(N / 20_000))} min to build for {N:,} accounts.")
+            st.markdown('<div class="cr-title">Live Excel model</div>', unsafe_allow_html=True)
             if st.button("Build live Excel model", key="b_live"):
-                with st.spinner("Building live Excel model (formulas linked to the Assumptions sheet) ..."):
+                with st.spinner("Building live Excel model ..."):
                     files["live"] = (excel_live.build_live_excel(res, "live"), f"Collection_Risk_Live_{rdate}.xlsx")
         else:
-            st.markdown("**Live Excel models by region**  \n"
-                        f"{N:,} accounts is more than one workbook can hold (limit {LIVE_MAX:,}), so live models are built one **region** at a time. "
-                        "Each uses the portfolio-wide roll rates (switchable on its Assumptions sheet) so its numbers tie to the national summary.")
+            st.markdown('<div class="cr-title">Live Excel models by region</div>', unsafe_allow_html=True)
             level = st.radio("Split by", ["State", "Zone"], horizontal=True, key="rg_level")
             plan = st.session_state.get("plan")
             if plan is None or plan["level"] != level:
@@ -274,13 +274,12 @@ with st.expander("📥 Excel models & downloads", expanded=True):
                 st.session_state["plan"] = plan
             order = np.argsort(-plan["n"])
             pick = st.selectbox("Region", [int(i) for i in order], format_func=lambda i: f"{plan['labels'][i]}  ({plan['n'][i]:,} accounts)", key="rg_pick")
-            st.caption(f"≈ {max(1, round(plan['n'][pick] / 30_000))}–{max(2, round(plan['n'][pick] / 20_000))} min to build.")
             b1, b2 = st.columns(2)
             if b1.button("Build this region", key="b_region"):
                 with st.spinner(f"Building live workbook for {plan['labels'][pick]} ..."):
                     sub = model.subset_result(res, plan["cid"] == pick, plan["labels"][pick])
                     files["region"] = (excel_live.build_live_excel(sub, "live"), f"Collection_Risk_Live_{plan['labels'][pick].replace(' ', '_')}_{rdate}.xlsx")
-            if b2.button(f"Build ALL {len(plan['labels'])} regions (ZIP)", key="b_all", help="Slow (about 3 minutes per workbook) and needs several GB of free disk - best run locally."):
+            if b2.button(f"Build all {len(plan['labels'])} regions (ZIP)", key="b_all", help="Slow, and needs a few GB of free disk - best run locally."):
                 bar = st.progress(0.0, text="Starting ...")
                 tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip"); tmp.close()
                 with zipfile.ZipFile(tmp.name, "w", zipfile.ZIP_STORED) as zf:
@@ -291,13 +290,13 @@ with st.expander("📥 Excel models & downloads", expanded=True):
                         del sub
                 bar.progress(1.0, text="Done")
                 files["allregions"] = (tmp.name, f"Collection_Risk_Live_ALL_REGIONS_{rdate}.zip")
-    with xb:
-        st.markdown("**National summary workbook**  \nStatic values for the whole portfolio: Summary, Roll rates, **Scenario analysis**, State / Zone / Cluster / Branch / Field-officer tables "
-                    "(location in separate columns), queues, data-quality. Builds in seconds, even for 1,000,000 accounts.")
+    with xb, st.container(border=True):
+        st.markdown('<div class="cr-title">National summary workbook</div>', unsafe_allow_html=True)
         if st.button("Build national summary workbook", key="b_sum"):
             with st.spinner("Building summary workbook ..."):
                 files["summary"] = (excel_live.build_live_excel(res, "summary"), f"Collection_Risk_National_Summary_{rdate}.xlsx")
-        st.markdown("**Customer-wise scores (CSV in a ZIP)**  \nKey columns for every account: location, bucket, score, tier, probability, POS at risk, flags, action.")
+    with xb, st.container(border=True):
+        st.markdown('<div class="cr-title">Customer-wise CSV</div>', unsafe_allow_html=True)
         if st.button("Build customer-wise CSV", key="b_csv"):
             with st.spinner("Writing CSV ..."):
                 cols = [("acct", "AccountID"), ("state", "State"), ("zone", "Zone"), ("cluster", "Cluster"), ("branch", "Branch"), ("fo", "Field Officer ID"),
