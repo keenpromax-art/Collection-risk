@@ -133,7 +133,7 @@ if prof is not None:
         if hist is None:
             st.sidebar.error("Needs AccountID and LAST_PAID_DATE columns: " + ", ".join(st.session_state.get("payhist_missing") or []))
         else:
-            st.sidebar.caption(f"{len(hist):,} accounts · {int(hist['n'].sum()):,} paid dates")
+            st.sidebar.caption(f"{len(hist['table']):,} accounts · {int(hist['table']['n'].sum()):,} paid dates")
     elif st.session_state.get("payhist_signature") is not None:
         st.session_state.pop("payhist_data", None); st.session_state.pop("payhist_signature", None)
 
