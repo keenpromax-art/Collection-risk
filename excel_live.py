@@ -131,7 +131,7 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
 
     # ------------------------------------------------------------------ sheets (tab order)
     geo = [nm for nm in ["State", "Zone", "Cluster", "Branch", "Field officer"] if nm in T]
-    order = ["Assumptions", "Summary", "Roll_Rates", "Scenario_Analysis"]
+    order = ["Assumptions", "Summary", "This_Month", "Roll_Rates", "Scenario_Analysis"]
     if live:
         order += ["Customer_Lookup"]
     order += [f"By_{nm.replace(' ', '_')}" for nm in geo]
@@ -287,6 +287,7 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
                               ("MultMin", P["mult_min"], "Score multiplier floor", "d2"),
                               ("MultMax", P["mult_max"], "Score multiplier cap", "d2"),
                               ("Pcap", P["pcap"], "Maximum probability", "pct"),
+                              ("LGD", P["lgd"], "Loss given default - expected loss = POS at risk x LGD", "pct"),
                               ("FB_Cur", P["fallback_flow"][0], "Fallback flow rate Current -> worse (only if no 'Was Current' accounts)", "pct"),
                               ("FB_130", P["fallback_flow"][1], "Fallback flow rate 1-30 -> 31-60 (only if no 'Was 1-30' accounts)", "pct"),
                               ("FB_Back", 0.02, "Fallback roll-back rate 1-30 -> Current (only if no 'Was 1-30' accounts)", "pct")]:
@@ -374,6 +375,7 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
         V("NextDue", "Next Month Due Date", "pay", 12, "date", g("next_due")); V("Late", "Last Pmt Lateness (days)", "pay", 10, "int", d["Last payment lateness (days)"])
         V("AvgPayDay", "Avg Paid Day", "pay", 8, "int", g("Avg paid day")); V("ProjPay", "Projected Payment", "pay", 12, "txt", g("Projected payment"))
         V("PayState", "Payment State", "pay", 12, "txt", g("Payment state")); V("PPay", "P(pay next mo)", "pay", 10, "pct", g("Pay next month prob"))
+        V("PaidSD", "Paid Day SD", "pay", 7, "dec", g("Paid day SD")); V("AvgLate", "Avg Days Late", "pay", 8, "dec", g("Avg days late"))
         V("Scope", "Scope", "scope", 24, "txt", d["Scope"]); V("Active", "Active Flag", "scope", 7, "int", d["Active flag"])
         V("Segment", "Segment", "scope", 14, "txt", d["Segment"]); V("Bad", "Bad Loan Flag", "scope", 7, "int", d["Bad loan flag"])
         # ---- calculated: ranks and payment timing
@@ -665,6 +667,65 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
     ch2 = wb.add_chart({"type": "column"}); ch2.set_title({"name": "Active accounts by risk tier"}); ch2.set_legend({"none": True})
     ch2.add_series({"categories": ["Summary", t0 + 2, 1, t0 + 5, 1], "values": ["Summary", t0 + 2, 5, t0 + 5, 5], "fill": {"color": "#C55A11"}})
     ws.insert_chart(19, 8, ch2, {"x_scale": 1.1, "y_scale": 1.0})
+
+    # ======================================================================= THIS MONTH
+    ws = S["This_Month"]; ws.set_column(0, 0, 2); ws.set_column(1, 1, 40); ws.set_column(2, 9, 15); ws.hide_gridlines(2)
+    ws.write(0, 1, "THIS MONTH - COLLECTIONS & RESOLUTION" + ("  (live)" if live else "  (national)") + ttl_suffix, title)
+    ws.merge_range(1, 1, 1, 8, "Collected = accounts whose Last Paid Date falls in the report month (the extract has no payment amount, so the EMI, arrears and POS of those accounts are shown). "
+                   "Resolved = the current bucket is better than the was bucket this month (rolled back). Closed = accounts closed this month, all segments." if live else
+                   "Collected = accounts whose Last Paid Date falls in the report month; resolved = rolled back this month. Values for the whole portfolio.", wrapnote)
+    ws.set_row(1, 30)
+    MC = lambda extra="": ("(m_Active=1)*ISNUMBER(m_LastPaid)*(m_LastPaid>=DATE(YEAR(ReportDate),MONTH(ReportDate),1))"
+                           f"*(m_LastPaid<DATE(YEAR(ReportDate),MONTH(ReportDate)+1,1)){extra}")
+
+    def m_crit(rv):
+        if rv["Metric"] == "Resolved - rolled back":
+            return "(m_Active=1)*(m_CurRank<m_WasRank)"
+        if rv["Metric"] == "Paid and resolved":
+            return MC("*(m_CurRank<m_WasRank)")
+        return MC()
+
+    fmon = {"Accounts": lambda xr, rv, l: f"=SUMPRODUCT({m_crit(rv)})",
+            "% of active": lambda xr, rv, l: f"=IFERROR(C{xr}/SUM(m_Active),0)",
+            "POS (₹)": lambda xr, rv, l: f"=SUMPRODUCT({m_crit(rv)}*m_Pos)",
+            "EMI (₹)": lambda xr, rv, l: f"=SUMPRODUCT({m_crit(rv)}*m_Emi)",
+            "Arrears (₹)": lambda xr, rv, l: f"=SUMPRODUCT({m_crit(rv)}*m_TArr)"}
+    r = ftable(ws, 3, 1, "1. Collections & resolution (active loans)", T["This month"].iloc[:3], fmon, {"Accounts": "int", "% of active": "pct"})
+    cr = T["This month"].iloc[3]
+    ws.write(r, 1, "Closed this month (all accounts) - values at generation", lab)
+    ws.write_number(r, 2, float(cr["Accounts"]), cell["int"])
+    ws.write_number(r, 4, float(cr["POS (₹)"]), cell["inr"])
+    ws.write_number(r, 5, float(cr["EMI (₹)"]), cell["inr"])
+    ws.write_number(r, 6, float(cr["Arrears (₹)"]), cell["inr"])
+    r += 1
+    ws.write(r, 1, "Collection efficiency (paid EMI / due EMI)", lab)
+    fw(ws, r, 2, f"=IFERROR(SUMPRODUCT({MC()}*m_Emi)/SUM(m_Emi),0)", cell["pct"], float(K["Collection efficiency"]))
+    ws.write(r, 4, "Expected loss next month (POS at risk x LGD)", lab)
+    fw(ws, r, 5, "=SUM(m_PosAtRisk)*LGD", cell["inr"], float(K["Expected loss next month (₹)"]))
+    r += 2
+
+    def month_fdict(extra):
+        """extra(xr, rv) -> additional criteria, e.g. '*(m_Product=$B5)'."""
+        return {"Active accounts": lambda xr, rv, l: f"=SUMPRODUCT((m_Active=1){extra(xr, rv)})",
+                "Paid this month": lambda xr, rv, l: f"=SUMPRODUCT({MC(extra(xr, rv))})",
+                "Paid %": lambda xr, rv, l: f"=IFERROR(D{xr}/C{xr},0)",
+                "Resolved this month": lambda xr, rv, l: f"=SUMPRODUCT((m_Active=1)*(m_CurRank<m_WasRank){extra(xr, rv)})",
+                "Resolved %": lambda xr, rv, l: f"=IFERROR(F{xr}/C{xr},0)",
+                "EMI of paid (₹)": lambda xr, rv, l: f"=SUMPRODUCT({MC(extra(xr, rv))}*m_Emi)",
+                "POS resolved (₹)": lambda xr, rv, l: f"=SUMPRODUCT((m_Active=1)*(m_CurRank<m_WasRank){extra(xr, rv)}*m_Pos)"}
+    mf = {"Active accounts": "int", "Paid this month": "int", "Resolved this month": "int"}
+    r = ftable(ws, r, 1, "2. By product", T["This month x product"], month_fdict(lambda xr, rv: f"*(m_Product=$B{xr})"), mf)
+    r = ftable(ws, r, 1, "3. By MOB band", T["This month x MOB band"],
+               month_fdict(lambda xr, rv: f'*(m_Mob>{bnd[rv["MOB band"]][0]})*(m_Mob<={bnd[rv["MOB band"]][1]})'), mf)
+    r = ftable(ws, r, 1, "4. By zone", T["This month x zone"], month_fdict(lambda xr, rv: f"*(m_Zone=$B{xr})"), mf)
+    r = ftable(ws, r, 1, "5. By cluster (location in separate columns)", T["This month x cluster"],
+               month_fdict(lambda xr, rv: f"*(m_Cluster=$B{xr})"), mf)
+    r = ftable(ws, r, 1, "6. Score validation - deciles and lift (values at generation)", T["Score deciles"], {})
+    r = ftable(ws, r, 1, "7. Calibration - average predicted probability vs observed roll", T["Calibration"], {})
+    fel = {"POS at risk (₹)": lambda xr, rv, l: f"=SUMIFS(m_PosAtRisk,m_Bucket,$B{xr})",
+           "LGD": lambda xr, rv, l: "=LGD", "Expected loss (₹)": lambda xr, rv, l: f"=D{xr}*E{xr}"}
+    r = ftable(ws, r, 1, "8. Expected loss by bucket", T["Expected loss"], fel, {"Accounts": "int", "LGD": "pct", "POS at risk (₹)": "inr", "Expected loss (₹)": "inr"})
+    r = ftable(ws, r, 1, "9. POS concentration (values at generation)", T["Concentration"], {}, {"Units": "int", "Top-10 POS share": "pct", "HHI": "dec"})
 
     # ======================================================================= GEOGRAPHY (location in separate columns)
     gparts = {"State": [("State", "State")], "Zone": [("Zone", "Zone")], "Cluster": [("Cluster", "Cluster"), ("Zone", "Zone")],

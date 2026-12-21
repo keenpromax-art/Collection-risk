@@ -167,6 +167,7 @@ if prof is not None:
         c1, c2 = st.columns(2)
         P["mult_min"] = c1.number_input("Multiplier floor", 0.1, 1.0, P["mult_min"], 0.05)
         P["mult_max"] = c2.number_input("Multiplier cap", 1.0, 3.0, P["mult_max"], 0.05)
+        P["lgd"] = st.slider("Loss given default (LGD) for expected loss", 0.0, 1.0, P["lgd"], 0.05)
         st.caption("Scenario names and factors (also editable in the Excel Assumptions sheet):")
         sc_ed = st.data_editor(pd.DataFrame({"Scenario": list(P["scenarios"]), "Factor": list(P["scenarios"].values())}), hide_index=True, key=f"scen_{sig}",
                                num_rows="dynamic", width="stretch")
@@ -254,6 +255,13 @@ if st.button("🚀 Generate model", type="primary"):
         sa = model.scenario_analysis(res)
         model.trim_memory()
     st.session_state.update(res=res, sa=sa, info=info, generated=dt.datetime.now(), source=source, files={})
+    kk = res["kpis"]; mt = res["tables"]["This month"]
+    runs = st.session_state.setdefault("runs", [])
+    runs.append({"Source": source, "Scenario": P["scenario"], "Active accounts": kk["Active in scope"], "POS (₹)": kk["Total POS (₹)"],
+                 "Bad POS %": kk["Bad loan % of POS"], "POS at risk (₹)": kk["POS at risk next month (₹)"],
+                 "Expected loss (₹)": kk["Expected loss next month (₹)"], "Paid %": mt.iloc[0]["% of active"],
+                 "Resolved %": mt.iloc[1]["% of active"], "Collection eff": kk["Collection efficiency"]})
+    del runs[:-50]
     st.success("Model generated.")
 
 if "res" not in st.session_state:
@@ -324,7 +332,8 @@ with st.expander("📥 Excel models & downloads", expanded=True):
                         ("pos", "POS"), ("tarr", "Total Arrears"), ("FINAL RISK SCORE", "Final Risk Score"), ("Risk tier", "Risk Tier"),
                         ("Roll-forward probability", "Roll-Fwd Probability"), ("POS at risk", "POS At Risk"), ("Priority index", "Priority Index"),
                         ("Early-warning flags", "Early-Warning Flags"), ("Pre-due alert", "Pre-Due Alert"), ("Avg paid day", "Avg Paid Day"),
-                        ("Projected payment", "Projected Payment"), ("Payment state", "Payment State"), ("Pay next month prob", "P(Pay Next Month)"),
+                        ("Projected payment", "Projected Payment"), ("Paid day SD", "Paid Day SD"), ("Avg days late", "Avg Days Late"),
+                        ("Payment state", "Payment State"), ("Pay next month prob", "P(Pay Next Month)"),
                         ("Collection action", "Collection Action"), ("Scope", "Scope")]
                 cols = [c for c in cols if c[0] in D.columns]
                 bio = io.BytesIO()
@@ -362,6 +371,29 @@ with tabs[0]:
     r2[2].metric("POS-weighted avg score", f"{K['POS-weighted avg risk score']:.1f}")
     r2[3].metric("POS at risk next month", f"₹{K['POS at risk next month (₹)']/1e7:,.2f} Cr")
     r2[4].metric("Bad loan POS", f"₹{K['Bad loan POS (₹)']/1e5:,.1f} L")
+    st.subheader("This month - collections & resolution")
+    mt = T["This month"]
+    mc = st.columns(4)
+    for col_, i_, lab_ in [(mc[0], 0, "Paid this month"), (mc[1], 1, "Resolved this month"), (mc[2], 3, "Closed this month")]:
+        row_ = mt.iloc[i_]
+        col_.metric(lab_, f"{int(row_['Accounts']):,}", f"{row_['% of active']:.1%} of active" if pd.notna(row_["% of active"]) else "", delta_color="off")
+    mc[3].metric("Collection efficiency", f"{K['Collection efficiency']:.1%}", "paid EMI / due EMI", delta_color="off")
+    show(mt)
+    pc1, pc2 = st.columns(2)
+    with pc1:
+        st.markdown("**By product**"); show(T["This month x product"])
+    with pc2:
+        st.markdown("**By MOB band**"); show(T["This month x MOB band"])
+    zc1, zc2 = st.columns(2)
+    with zc1:
+        st.markdown("**By zone**"); show(T["This month x zone"])
+    with zc2:
+        st.markdown("**By cluster**"); show(T["This month x cluster"])
+    with st.expander(f"Score validation - Gini {K['Gini']:.2f} · KS {K['KS']:.2f}"):
+        st.caption("Decile 1 = highest scores. Lift = share of bad POS captured by the top deciles.")
+        show(T["Score deciles"])
+        st.markdown("**Calibration** - average predicted next-month probability vs this month's observed roll")
+        show(T["Calibration"])
     st.subheader("Payment projection")
     pp = D.loc[ACT]
     paid = pp["Projected payment"] == "Paid"
@@ -388,6 +420,10 @@ with tabs[0]:
     with cb:
         st.caption("POS by bucket (₹)"); st.bar_chart(T["Bucket"].set_index("Bucket")["POS (₹)"], height=220)
         st.caption("Active accounts by risk tier"); st.bar_chart(T["Tier x bucket"].set_index("Risk tier")["Total"], height=220)
+        st.caption("Risk × POS (5,000-account sample, POS clipped at its 99th percentile)")
+        qs = D.loc[ACT, ["FINAL RISK SCORE", "pos", "Risk tier"]].copy()
+        qs["pos"] = qs["pos"].clip(upper=qs["pos"].quantile(0.99))
+        st.scatter_chart(qs.sample(min(5000, len(qs)), random_state=0), x="FINAL RISK SCORE", y="pos", color="Risk tier", height=220)
     st.subheader("Product"); show(T["Product"])
     st.subheader("Scheme (compare bad rate with assumed scheme points → recalibrate in Settings)"); show(T["Scheme"])
     c1, c2 = st.columns(2)
@@ -399,6 +435,16 @@ with tabs[0]:
     if res.get("pay_chain") is not None:
         st.caption("Payment-state chain - month to month, from the payment history")
         show(res["pay_chain"])
+        pmm = res["pay_chain"].loc["From Missed", "To Missed"] if "From Missed" in res["pay_chain"].index else np.nan
+        if pd.notna(pmm):
+            st.caption(f"After a missed month: {1 - pmm:.0%} chance of paying next month, expected wait to pay again "
+                       f"{'never' if pmm >= 1 else f'{1 / (1 - pmm):.1f} months'}.")
+    if st.session_state.get("runs"):
+        with st.expander(f"Run history this session ({len(st.session_state['runs'])})"):
+            rh = pd.DataFrame(st.session_state["runs"]); rh.insert(0, "Run", range(1, len(rh) + 1))
+            show(rh)
+            if len(rh) > 1:
+                st.line_chart(rh.set_index("Run")[["POS at risk (₹)", "Expected loss (₹)"]], height=200)
 
 
 # ------------------------------------------------------------------ Priority queue
@@ -491,11 +537,14 @@ with tabs[2]:
             st.markdown("**Payment behaviour**")
             nd = row["Next EMI due date"]
             kv_table(pd.DataFrame({"": ["Last paid", "Days since last paid", "Last payment lateness", "Current month due date", "Next EMI due", "Days to next due",
-                                        "Avg paid day", "Projected payment", "Payment state", "Pay next month"],
+                                        "Avg paid day", "Paid day spread", "Avg days late", "Projected payment", "Payment state", "Pay next month"],
                                    " ": [f"{row['lastpaid']:%d-%b-%Y}" if pd.notna(row["lastpaid"]) else "never / blank", f"{row['Days since last paid']:.0f}",
                                          f"{row['Last payment lateness (days)']:.0f} days", f"{row['cur_due']:%d-%b-%Y}" if pd.notna(row["cur_due"]) else "",
                                          f"{nd:%d-%b-%Y}" if pd.notna(nd) else "overdue", "" if pd.isna(row["Days to next due"]) else f"{row['Days to next due']:.0f}",
-                                         "" if pd.isna(row.get("Avg paid day")) else f"{row['Avg paid day']:.0f}", row.get("Projected payment", ""),
+                                         "" if pd.isna(row.get("Avg paid day")) else f"{row['Avg paid day']:.0f}",
+                                         "" if pd.isna(row.get("Paid day SD")) else f"± {row['Paid day SD']:.1f} days",
+                                         "" if pd.isna(row.get("Avg days late")) else f"{row['Avg days late']:+.1f} days",
+                                         row.get("Projected payment", ""),
                                          row.get("Payment state", ""), "" if pd.isna(row.get("Pay next month prob")) else f"{row['Pay next month prob']:.0%}"]}))
         if scored:
             w = np.array([PP["weights"][k] for k, _ in model.COMPONENTS], float); w = w / w.sum()
@@ -530,6 +579,11 @@ with tabs[3]:
     st.caption(f"Top 15 by {sort_by}")
     lab_series = t.head(15)[loc_cols[0]].astype(str) if len(loc_cols) == 1 else t.head(15)[loc_cols[0]].astype(str) + " (" + t.head(15)[loc_cols[-1]].astype(str) + ")"
     st.bar_chart(pd.Series(t.head(15)[sort_by].to_numpy(), index=lab_series.to_numpy()), height=260)
+    if "Field officer scorecard" in T:
+        with st.expander("Field-officer scorecard (paid, resolved, efficiency, bad rate)"):
+            show(T["Field officer scorecard"])
+    with st.expander("POS concentration (top-10 share, HHI)"):
+        show(T["Concentration"])
 
 # ------------------------------------------------------------------ Scenario analysis
 with tabs[4]:
@@ -563,9 +617,10 @@ with tabs[4]:
     st.caption("Extends the roll rates: each month the portfolio moves Current → 1-30 → 31-60 → 61+ with the stressed matrix "
                "of the selected scenario (61+ absorbing - no exits or cures modelled).")
     mk = model.markov_roll(res)
-    k1, k2 = st.columns(2)
+    k1, k2, k3 = st.columns(3)
     k1.metric("Expected months to 61+", f"{mk['expected_months']:.1f}")
     k2.metric("Bad POS after 12 months", f"₹{mk['projection']['Bad POS (₹)'].iloc[-1]/1e7:,.2f} Cr")
+    k3.metric("Expected loss next month", f"₹{K['Expected loss next month (₹)']/1e7:,.2f} Cr", f"LGD {PP['lgd']:.0%}", delta_color="off")
     st.line_chart(mk["projection"].set_index("Month")[["Current", "1-30", "31-60", "61+"]], height=260)
     show(mk["projection"])
     with st.expander("Transition matrix & expected months to 61+ by bucket"):

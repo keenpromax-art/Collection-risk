@@ -46,7 +46,7 @@ def default_params():
                   (42, "High", "Regular home visit + AUM/UM visit"),
                   (60, "Critical", "Regular home visit + UM/TSM visits")],
         "na_action": "Account closed",             # action text for n/a (not scored / closed) accounts
-        "flow61": 0.60, "mult_min": 0.5, "mult_max": 1.5, "tilt": 0.20, "pcap": 0.95,
+        "flow61": 0.60, "mult_min": 0.5, "mult_max": 1.5, "tilt": 0.20, "pcap": 0.95, "lgd": 0.60,
         "scenarios": {"Base": 1.0, "Mild stress": 1.2, "Severe stress": 1.4, "Improvement": 0.85},
         "scenario": "Base",
         "flow_basis": "Observed (Was -> Current)",   # or "Projected month-end"
@@ -409,20 +409,22 @@ def load_payment_history(source, filename, chunk_rows=CHUNK_ROWS):
         h = h[(h["acct"] != "") & h["lastpaid"].notna()].drop_duplicates(["acct", "lastpaid"])   # shortcut: de-duped per chunk
         if len(h):
             h["day"] = h["lastpaid"].dt.day
-            aggs.append(h.groupby("acct").agg(day_sum=("day", "sum"), n=("day", "size"), latest=("lastpaid", "max")))
+            h["day2"] = h["day"].astype(float) ** 2
+            aggs.append(h.groupby("acct").agg(day_sum=("day", "sum"), day_sq=("day2", "sum"), n=("day", "size"), latest=("lastpaid", "max")))
             h["mnum"] = (h["lastpaid"].dt.year * 12 + h["lastpaid"].dt.month - 1).astype("int32")
             months.append(h.groupby(["acct", "mnum"], as_index=False)["day"].max())
     if not aggs:
-        return {"table": pd.DataFrame(columns=["avg_day", "latest", "n"]), "monthly": None}, []
-    a = pd.concat(aggs).groupby(level=0).agg(day_sum=("day_sum", "sum"), n=("n", "sum"), latest=("latest", "max"))
+        return {"table": pd.DataFrame(columns=["avg_day", "sd_day", "latest", "n"]), "monthly": None}, []
+    a = pd.concat(aggs).groupby(level=0).agg(day_sum=("day_sum", "sum"), day_sq=("day_sq", "sum"), n=("n", "sum"), latest=("latest", "max"))
     a["avg_day"] = a["day_sum"] / a["n"]
+    a["sd_day"] = np.sqrt(np.maximum(0, a["day_sq"] / a["n"] - a["avg_day"] ** 2))   # spread of paid days
     # compact month-by-month record (account code, month number, paid day) for the payment-state chain
     mm = pd.concat(months, ignore_index=True)
     codes = a.index.get_indexer(mm["acct"].to_numpy()).astype("int32")
     keep = codes >= 0
     monthly = pd.DataFrame({"acct": codes[keep], "mnum": mm["mnum"].to_numpy()[keep], "day": mm["day"].to_numpy()[keep].astype("int8")})
     monthly = monthly.groupby(["acct", "mnum"], as_index=False)["day"].max()   # an account split across chunks
-    return {"table": a[["avg_day", "latest", "n"]], "monthly": monthly}, []
+    return {"table": a[["avg_day", "sd_day", "latest", "n"]], "monthly": monthly}, []
 
 
 def detect_report_date(d):
@@ -675,6 +677,10 @@ def _payment_chain(d, table, monthly, rd):
     first = pd.to_datetime(pd.DataFrame({"year": mnum // 12, "month": mnum % 12 + 1, "day": 1}))
     due_c = np.minimum(due, first.dt.days_in_month.to_numpy())
     state = (day > due_c).astype(np.int8)                                   # 0 on time, 1 late
+    uq, inv = np.unique(pos, return_inverse=True)                           # habitual lateness vs the due date
+    gsum, gcnt = np.bincount(inv, weights=(day - due_c).astype(float)), np.bincount(inv)
+    late_arr = np.full(len(d), np.nan); late_arr[uq] = gsum / gcnt
+    d["Avg days late"] = late_arr
     same = pos[1:] == pos[:-1]
     gap = (mnum[1:] - mnum[:-1])[same]
     prev, cur = state[:-1][same], state[1:][same]
@@ -737,6 +743,7 @@ def add_payment_projection(d, hist, report_date):
     paid = has & (latest.dt.year == rd.year) & (latest.dt.month == rd.month)
     label = np.where(paid, "Paid", proj.dt.strftime("%d-%b"))
     d["Avg paid day"] = avg.astype("float32").to_numpy()
+    d["Paid day SD"] = (h["sd_day"].astype("float32").to_numpy() if hist is not None else np.full(len(d), np.nan, "float32"))
     d["Projected payment"] = pd.Series(np.where(has, label, ""), index=d.index)
     return {"match": match, "chain": chain}
 
@@ -822,7 +829,8 @@ def _geo_table(a, name, top_tier):
 def finalize(d, P, rd, roll, act_arr=None):
     amask = d["Active flag"].to_numpy() == 1
     need = ["pos", "bucket", "Bad loan flag", "FINAL RISK SCORE", "POS at risk", "Risk tier", "tarr", "dpd", "mob", "roll_final", "product",
-            "scheme", "zone", "state", "cluster", "branch", "fo", "Segment", "Priority index"] + [k for k, _, _ in EW_FLAGS]
+            "scheme", "zone", "state", "cluster", "branch", "fo", "Segment", "Priority index",
+            "lastpaid", "emi", "crank", "wrank", "Roll-forward probability"] + [k for k, _, _ in EW_FLAGS]
     a = d.loc[amask, [c for c in need if c in d.columns]]
     tot_pos = a["pos"].sum()
     tier_names = [t[1] for t in sorted(P["tiers"], key=lambda t: t[0])]
@@ -884,6 +892,113 @@ def finalize(d, P, rd, roll, act_arr=None):
                     "Of which 1-30": int((x["bucket"] == "1-30").sum()), "Flagged but Current": int((x["bucket"] == "Current").sum()),
                     "Avg risk score": x["FINAL RISK SCORE"].mean() if len(x) else 0})
     T["Early warning"] = pd.DataFrame(ewr)
+
+    # this month: what has been collected and resolved so far
+    lp = a["lastpaid"]
+    paid_m = ((lp.dt.year == rd.year) & (lp.dt.month == rd.month)).to_numpy()
+    cured = (a["crank"] < a["wrank"]).to_numpy()
+    cd = d["closed_date"]
+    closed_m = (d["Scope"] == "Closed").to_numpy() & (cd.dt.year == rd.year).to_numpy() & (cd.dt.month == rd.month).to_numpy()
+
+    def mrow(name, m):
+        x = a.loc[m]
+        return {"Metric": name, "Accounts": int(m.sum()), "% of active": m.sum() / max(1, len(a)),
+                "POS (₹)": x["pos"].sum(), "EMI (₹)": x["emi"].sum(), "Arrears (₹)": x["tarr"].sum()}
+
+    T["This month"] = pd.DataFrame([
+        mrow("Paid this month", paid_m), mrow("Resolved - rolled back", cured), mrow("Paid and resolved", paid_m & cured),
+        {"Metric": "Closed this month (all accounts)", "Accounts": int(closed_m.sum()), "% of active": np.nan,
+         "POS (₹)": d.loc[closed_m, "pos"].sum(), "EMI (₹)": d.loc[closed_m, "emi"].sum(), "Arrears (₹)": d.loc[closed_m, "tarr"].sum()}])
+
+    def mtable(keys, label, attrs=()):
+        f = pd.DataFrame({"key": np.asarray(keys, dtype=object), "pos": a["pos"].to_numpy(), "emi": a["emi"].to_numpy(),
+                          "tarr": a["tarr"].to_numpy(), "paid": paid_m, "cured": cured})
+        for at in attrs:
+            f[at] = a[at].to_numpy()
+        f["paid_pos"] = np.where(paid_m, f["pos"], 0); f["paid_emi"] = np.where(paid_m, f["emi"], 0); f["cured_pos"] = np.where(cured, f["pos"], 0)
+        g = f.groupby("key").agg(Active=("pos", "size"), POS=("pos", "sum"), Paid=("paid", "sum"), PaidPOS=("paid_pos", "sum"),
+                                 PaidEMI=("paid_emi", "sum"), Cured=("cured", "sum"), CuredPOS=("cured_pos", "sum"))
+        t = pd.DataFrame({"Active accounts": g["Active"], "Paid this month": g["Paid"],
+                          "Paid %": g["Paid"] / g["Active"].replace(0, np.nan), "Resolved this month": g["Cured"],
+                          "Resolved %": g["Cured"] / g["Active"].replace(0, np.nan), "EMI of paid (₹)": g["PaidEMI"],
+                          "POS resolved (₹)": g["CuredPOS"]})
+        if attrs:                                  # location columns, attached by the most-accounts rule
+            cc = f.groupby(["key"] + attrs).size().rename("n").reset_index()
+            cc = cc.sort_values("n", ascending=False, kind="stable").drop_duplicates("key").set_index("key")[attrs]
+            t = cc.join(t, how="right")
+        t.insert(0, label, t.index.astype(str))
+        t = t.rename(columns={at: at.title() for at in attrs})
+        return t.sort_values("Active accounts", ascending=False).reset_index(drop=True)
+
+    T["This month x product"] = mtable(a["product"].to_numpy(), "Product")
+    T["This month x MOB band"] = mtable(pd.cut(a["mob"], [-1, 3, 6, 12, 24, 36, 1000], labels=["1-3", "4-6", "7-12", "13-24", "25-36", "37+"]), "MOB band")
+    T["This month x zone"] = mtable(a["zone"].to_numpy(), "Zone")
+    T["This month x cluster"] = mtable(a["cluster"].to_numpy(), "Cluster", ["zone", "state"])
+
+    # score validation: deciles, lift, Gini / KS
+    n_a = max(1, len(a))
+    srt = np.argsort(-a["FINAL RISK SCORE"].to_numpy(), kind="stable")
+    dec = np.minimum((np.arange(len(a)) * 10) // n_a, 9) + 1
+    val = pd.DataFrame({"Decile": dec, "Score": a["FINAL RISK SCORE"].to_numpy()[srt],
+                        "Bad": a["Bad loan flag"].to_numpy()[srt], "POS": a["pos"].to_numpy()[srt],
+                        "Prob": a["Roll-forward probability"].to_numpy()[srt]})
+    val["BadPOS"] = val["Bad"] * val["POS"]
+    gd = val.groupby("Decile").agg(**{"Min score": ("Score", "min"), "Max score": ("Score", "max"), "Accounts": ("Bad", "size"),
+                                      "Bad accounts": ("Bad", "sum"), "POS (₹)": ("POS", "sum"), "Bad POS (₹)": ("BadPOS", "sum"),
+                                      "Avg predicted prob": ("Prob", "mean")})
+    gd["Bad rate"] = gd["Bad accounts"] / gd["Accounts"]
+    gd["% accounts (cum)"] = gd["Accounts"].cumsum() / n_a
+    gd["% bad POS captured"] = gd["Bad POS (₹)"].cumsum() / max(1e-9, gd["Bad POS (₹)"].sum())
+    T["Score deciles"] = gd.reset_index()
+    xs = np.r_[0, gd["% accounts (cum)"].to_numpy()]; ys = np.r_[0, gd["% bad POS captured"].to_numpy()]
+    k["Gini"] = float(np.sum((xs[1:] - xs[:-1]) * (ys[1:] + ys[:-1])) - 1)   # 2 x area under the lift curve - 1
+    k["KS"] = float(np.max(ys - xs))
+
+    # calibration: predicted next-month probability vs this month's observed roll
+    cal = []
+    for i, b in enumerate(BUCKETS[:2]):
+        m = a["wrank"].to_numpy() == i
+        if m.any():
+            cal.append({"Was bucket": f"Was {b}", "Accounts": int(m.sum()),
+                        "Avg predicted prob": float(a.loc[m, "Roll-forward probability"].mean()),
+                        "Observed roll rate": float((a["crank"].to_numpy()[m] > i).mean())})
+    T["Calibration"] = pd.DataFrame(cal)
+
+    # expected loss at an editable LGD, and this month's collection efficiency
+    el = a.groupby("bucket", observed=True).agg(Accounts=("pos", "size"), **{"POS at risk (₹)": ("POS at risk", "sum")})
+    el["LGD"] = P["lgd"]; el["Expected loss (₹)"] = el["POS at risk (₹)"] * P["lgd"]
+    T["Expected loss"] = el.reindex(BUCKETS).reset_index().rename(columns={"bucket": "Bucket"})
+    k["Expected loss next month (₹)"] = float(a["POS at risk"].sum() * P["lgd"])
+    k["Collection efficiency"] = float(a.loc[paid_m, "emi"].sum() / a["emi"].sum()) if a["emi"].sum() else 0.0
+
+    # field-officer scorecard
+    fo_ok = a["fo"].astype(str).to_numpy() != ""
+    if fo_ok.any():
+        f = pd.DataFrame({"key": a["fo"].to_numpy(dtype=object), "pos": a["pos"].to_numpy(), "emi": a["emi"].to_numpy(),
+                          "paid_emi": np.where(paid_m, a["emi"].to_numpy(), 0), "paid": paid_m, "cured": cured,
+                          "bad": a["Bad loan flag"].to_numpy(), "par": a["POS at risk"].to_numpy()})
+        for at in ("branch", "zone", "state"):
+            f[at] = a[at].to_numpy()
+        f = f[fo_ok]
+        g = f.groupby("key").agg(Active=("pos", "size"), POS=("pos", "sum"), Paid=("paid", "sum"), PaidEMI=("paid_emi", "sum"),
+                                 EMI=("emi", "sum"), Cured=("cured", "sum"), Bad=("bad", "sum"), Par=("par", "sum"))
+        loc = f.groupby(["key", "branch", "zone", "state"]).size().rename("n").reset_index()
+        loc = loc.sort_values("n", ascending=False, kind="stable").drop_duplicates("key").set_index("key")[["branch", "zone", "state"]]
+        t = loc.join(pd.DataFrame({"Active accounts": g["Active"], "POS (₹)": g["POS"], "Paid this month": g["Paid"],
+                                   "Paid %": g["Paid"] / g["Active"].replace(0, np.nan), "Resolved this month": g["Cured"],
+                                   "Resolved %": g["Cured"] / g["Active"].replace(0, np.nan),
+                                   "Collection eff %": g["PaidEMI"] / g["EMI"].replace(0, np.nan),
+                                   "Bad rate": g["Bad"] / g["Active"].replace(0, np.nan), "POS at risk (₹)": g["Par"]}), how="right")
+        t.insert(0, "Field Officer", t.index.astype(str))
+        T["Field officer scorecard"] = t.rename(columns={"branch": "Branch", "zone": "Zone", "state": "State"}).sort_values("POS (₹)", ascending=False).reset_index(drop=True)
+
+    # POS concentration
+    conc = []
+    for lvl, col in [("State", "state"), ("Zone", "zone"), ("Cluster", "cluster"), ("Branch", "branch"), ("Field officer", "fo")]:
+        g = a.groupby(col, observed=True)["pos"].sum().sort_values(ascending=False)
+        sh = g / g.sum() if g.sum() else g
+        conc.append({"Level": lvl, "Units": int(len(g)), "Top-10 POS share": float(sh.head(10).sum()), "HHI": float((sh ** 2).sum() * 10000)})
+    T["Concentration"] = pd.DataFrame(conc)
 
     # full priority list per segment (ranked row labels only - the Excel queue sheets list every account)
     Q = {}
