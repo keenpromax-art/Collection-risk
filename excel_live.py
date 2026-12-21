@@ -373,6 +373,7 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
         V("LastPaid", "Last Paid Date", "pay", 12, "date", g("lastpaid")); V("CurDue", "Current Month Due Date", "pay", 12, "date", g("cur_due"))
         V("NextDue", "Next Month Due Date", "pay", 12, "date", g("next_due")); V("Late", "Last Pmt Lateness (days)", "pay", 10, "int", d["Last payment lateness (days)"])
         V("AvgPayDay", "Avg Paid Day", "pay", 8, "int", g("Avg paid day")); V("ProjPay", "Projected Payment", "pay", 12, "txt", g("Projected payment"))
+        V("PayState", "Payment State", "pay", 12, "txt", g("Payment state")); V("PPay", "P(pay next mo)", "pay", 10, "pct", g("Pay next month prob"))
         V("Scope", "Scope", "scope", 24, "txt", d["Scope"]); V("Active", "Active Flag", "scope", 7, "int", d["Active flag"])
         V("Segment", "Segment", "scope", 14, "txt", d["Segment"]); V("Bad", "Bad Loan Flag", "scope", 7, "int", d["Bad loan flag"])
         # ---- calculated: ranks and payment timing
@@ -848,7 +849,9 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
             ("roll_final", "Roll rate", "RollFinal", "txt"), ("FINAL RISK SCORE", "FINAL RISK SCORE", "Final", "dec"), ("Risk tier", "Risk tier", "Tier", "txt"),
             ("Roll-forward probability", "Roll-fwd prob", "Prob", "pct"), ("POS at risk", "POS at risk", "PosAtRisk", "inr"),
             ("Early-warning flags", "Early-warning flags", "EwText", "txt"), ("Days since last paid", "Days since last paid", "DaysPaid", "int"),
-            ("Next EMI due date", "Next EMI due", "Upcoming", "date"), ("Pre-due alert", "Pre-due alert", "PreDue", "txt"), ("Collection action", "Collection action", "Action", "txt")]
+            ("Next EMI due date", "Next EMI due", "Upcoming", "date"), ("Pre-due alert", "Pre-due alert", "PreDue", "txt"),
+            ("Payment state", "Payment state", "PayState", "txt"), ("Pay next month prob", "P(pay next mo)", "PPay", "pct"),
+            ("Collection action", "Collection action", "Action", "txt")]
     dd = res["df"]
     for seg in M.SEGMENT_ORDER:
         ws = S["Queue_" + seg.replace(" ", "_")]

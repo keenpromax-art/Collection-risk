@@ -324,7 +324,8 @@ with st.expander("📥 Excel models & downloads", expanded=True):
                         ("pos", "POS"), ("tarr", "Total Arrears"), ("FINAL RISK SCORE", "Final Risk Score"), ("Risk tier", "Risk Tier"),
                         ("Roll-forward probability", "Roll-Fwd Probability"), ("POS at risk", "POS At Risk"), ("Priority index", "Priority Index"),
                         ("Early-warning flags", "Early-Warning Flags"), ("Pre-due alert", "Pre-Due Alert"), ("Avg paid day", "Avg Paid Day"),
-                        ("Projected payment", "Projected Payment"), ("Collection action", "Collection Action"), ("Scope", "Scope")]
+                        ("Projected payment", "Projected Payment"), ("Payment state", "Payment State"), ("Pay next month prob", "P(Pay Next Month)"),
+                        ("Collection action", "Collection Action"), ("Scope", "Scope")]
                 cols = [c for c in cols if c[0] in D.columns]
                 bio = io.BytesIO()
                 D[[c[0] for c in cols]].rename(columns=dict(cols)).to_csv(bio, index=False, encoding="utf-8-sig",
@@ -395,6 +396,9 @@ with tabs[0]:
     st.subheader("Early-warning triggers"); show(T["Early warning"])
     if res.get("pay_match"):
         st.subheader("Payment history match"); show(pd.DataFrame({"Check": list(res["pay_match"]), "Accounts": list(res["pay_match"].values())}))
+    if res.get("pay_chain") is not None:
+        st.caption("Payment-state chain - month to month, from the payment history")
+        show(res["pay_chain"])
 
 
 # ------------------------------------------------------------------ Priority queue
@@ -425,6 +429,7 @@ with tabs[1]:
              ("tarr", "Total arrears (₹)"), ("EMIs in arrears", "EMIs in arrears"), ("roll_final", "Roll rate"), ("FINAL RISK SCORE", "Final score"),
              ("Risk tier", "Risk tier"), ("Roll-forward probability", "Roll-fwd prob"), ("POS at risk", "POS at risk (₹)"), ("Early-warning flags", "Early-warning flags"),
              ("Days since last paid", "Days since paid"), ("Avg paid day", "Avg paid day"), ("Projected payment", "Projected payment"),
+             ("Payment state", "Payment state"), ("Pay next month prob", "P(pay next)"),
              ("Pre-due alert", "Pre-due alert"), ("Collection action", "Collection action")]
     qcols = [(a_, b_) for a_, b_ in qcols if a_ in D.columns]
     sub = D.loc[m, [a_ for a_, _ in qcols] + ["Priority index"]]
@@ -486,11 +491,12 @@ with tabs[2]:
             st.markdown("**Payment behaviour**")
             nd = row["Next EMI due date"]
             kv_table(pd.DataFrame({"": ["Last paid", "Days since last paid", "Last payment lateness", "Current month due date", "Next EMI due", "Days to next due",
-                                        "Avg paid day", "Projected payment"],
+                                        "Avg paid day", "Projected payment", "Payment state", "Pay next month"],
                                    " ": [f"{row['lastpaid']:%d-%b-%Y}" if pd.notna(row["lastpaid"]) else "never / blank", f"{row['Days since last paid']:.0f}",
                                          f"{row['Last payment lateness (days)']:.0f} days", f"{row['cur_due']:%d-%b-%Y}" if pd.notna(row["cur_due"]) else "",
                                          f"{nd:%d-%b-%Y}" if pd.notna(nd) else "overdue", "" if pd.isna(row["Days to next due"]) else f"{row['Days to next due']:.0f}",
-                                         "" if pd.isna(row.get("Avg paid day")) else f"{row['Avg paid day']:.0f}", row.get("Projected payment", "")]}))
+                                         "" if pd.isna(row.get("Avg paid day")) else f"{row['Avg paid day']:.0f}", row.get("Projected payment", ""),
+                                         row.get("Payment state", ""), "" if pd.isna(row.get("Pay next month prob")) else f"{row['Pay next month prob']:.0%}"]}))
         if scored:
             w = np.array([PP["weights"][k] for k, _ in model.COMPONENTS], float); w = w / w.sum()
             bd = pd.DataFrame({"Component": [n for _, n in model.COMPONENTS], "Score (0-100)": [row[k] for k, _ in model.COMPONENTS],
@@ -553,6 +559,17 @@ with tabs[4]:
     show(bst, height=360)
     if picks:
         st.bar_chart(bst.head(15).set_index("State")[picks], height=300)
+    st.subheader("Markov chain - multi-month projection")
+    st.caption("Extends the roll rates: each month the portfolio moves Current → 1-30 → 31-60 → 61+ with the stressed matrix "
+               "of the selected scenario (61+ absorbing - no exits or cures modelled).")
+    mk = model.markov_roll(res)
+    k1, k2 = st.columns(2)
+    k1.metric("Expected months to 61+", f"{mk['expected_months']:.1f}")
+    k2.metric("Bad POS after 12 months", f"₹{mk['projection']['Bad POS (₹)'].iloc[-1]/1e7:,.2f} Cr")
+    st.line_chart(mk["projection"].set_index("Month")[["Current", "1-30", "31-60", "61+"]], height=260)
+    show(mk["projection"])
+    with st.expander("Transition matrix & expected months to 61+ by bucket"):
+        show(mk["matrix"]); show(mk["time_by_state"])
 
 # ------------------------------------------------------------------ Roll rates
 with tabs[5]:

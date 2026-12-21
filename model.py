@@ -404,17 +404,25 @@ def load_payment_history(source, filename, chunk_rows=CHUNK_ROWS):
             return None, missing
         frames = (_history_long(raw, acct, dcols)
                   for raw in iter_raw(source, filename, list(dict.fromkeys([acct] + dcols)), chunk_rows))
-    aggs = []
+    aggs, months = [], []
     for h in frames:
         h = h[(h["acct"] != "") & h["lastpaid"].notna()].drop_duplicates(["acct", "lastpaid"])   # shortcut: de-duped per chunk
         if len(h):
             h["day"] = h["lastpaid"].dt.day
             aggs.append(h.groupby("acct").agg(day_sum=("day", "sum"), n=("day", "size"), latest=("lastpaid", "max")))
+            h["mnum"] = (h["lastpaid"].dt.year * 12 + h["lastpaid"].dt.month - 1).astype("int32")
+            months.append(h.groupby(["acct", "mnum"], as_index=False)["day"].max())
     if not aggs:
-        return pd.DataFrame(columns=["avg_day", "latest", "n"]), []
+        return {"table": pd.DataFrame(columns=["avg_day", "latest", "n"]), "monthly": None}, []
     a = pd.concat(aggs).groupby(level=0).agg(day_sum=("day_sum", "sum"), n=("n", "sum"), latest=("latest", "max"))
     a["avg_day"] = a["day_sum"] / a["n"]
-    return a[["avg_day", "latest", "n"]], []
+    # compact month-by-month record (account code, month number, paid day) for the payment-state chain
+    mm = pd.concat(months, ignore_index=True)
+    codes = a.index.get_indexer(mm["acct"].to_numpy()).astype("int32")
+    keep = codes >= 0
+    monthly = pd.DataFrame({"acct": codes[keep], "mnum": mm["mnum"].to_numpy()[keep], "day": mm["day"].to_numpy()[keep].astype("int8")})
+    monthly = monthly.groupby(["acct", "mnum"], as_index=False)["day"].max()   # an account split across chunks
+    return {"table": a[["avg_day", "latest", "n"]], "monthly": monthly}, []
 
 
 def detect_report_date(d):
@@ -634,30 +642,93 @@ def _prob_fields(d, P, flow_used, avgF):
     d["Pre-due alert"] = pd.Categorical.from_codes((act & (dtn >= 0) & (dtn <= P["pre_due_days"]) & (final >= P["pre_due_min"])).astype(int), ["", "Call now"])
 
 
+PAY_STATES = ["On time", "Late", "Missed"]
+
+
+def _payment_chain(d, table, monthly, rd):
+    """Markov chain of the monthly payment state (On time / Late / Missed) from the history's
+    paid dates (plus the main file's Last Paid Date). Adds 'Payment state' and
+    'Pay next month prob' to d and returns the transition matrix table."""
+    if monthly is None or not len(monthly):
+        return None
+    base_ids = pd.Index(d["acct"].astype(str))
+    pos = base_ids.get_indexer(table.index)[monthly["acct"].to_numpy()]     # history code -> base position
+    mnum = monthly["mnum"].to_numpy().astype(int)
+    day = monthly["day"].to_numpy().astype(int)
+    ok = pos >= 0
+    if not ok.any():
+        return None
+    pos, mnum, day = pos[ok], mnum[ok], day[ok]
+    # the main file's Last Paid Date is one more month
+    bl = d["lastpaid"].to_numpy()
+    m = pd.notna(bl)
+    if m.any():
+        b = pd.DatetimeIndex(bl[m])
+        pos = np.concatenate([pos, np.flatnonzero(m)])
+        mnum = np.concatenate([mnum, b.year * 12 + b.month - 1])
+        day = np.concatenate([day, b.day.to_numpy()])
+    order = np.lexsort((day, mnum, pos))
+    pos, mnum, day = pos[order], mnum[order], day[order]
+    keep = np.r_[(pos[1:] != pos[:-1]) | (mnum[1:] != mnum[:-1]), True]   # one row per account-month, newest day
+    pos, mnum, day = pos[keep], mnum[keep], day[keep]
+    due = d["cur_due"].dt.day.fillna(d["first_emi"].dt.day).fillna(5).to_numpy()[pos]
+    first = pd.to_datetime(pd.DataFrame({"year": mnum // 12, "month": mnum % 12 + 1, "day": 1}))
+    due_c = np.minimum(due, first.dt.days_in_month.to_numpy())
+    state = (day > due_c).astype(np.int8)                                   # 0 on time, 1 late
+    same = pos[1:] == pos[:-1]
+    gap = (mnum[1:] - mnum[:-1])[same]
+    prev, cur = state[:-1][same], state[1:][same]
+    pc = np.zeros(9)
+    one = gap == 1
+    pc += np.bincount(prev[one] * 3 + cur[one], minlength=9)
+    two = gap >= 2
+    pc += np.bincount(prev[two] * 3 + 2, minlength=9)                       # paid month -> first missed
+    pc[8] += (gap[two] - 2).sum()                                           # missed -> missed repeats
+    pc += np.bincount(6 + cur[two], minlength=9)                            # missed -> paid again
+    C = pc.reshape(3, 3).astype(int)
+    rs = C.sum(axis=1, keepdims=True)
+    Mat = np.where(rs > 0, C / np.maximum(rs, 1), np.nan)
+    out = pd.DataFrame(Mat, index=[f"From {x}" for x in PAY_STATES], columns=[f"To {x}" for x in PAY_STATES])
+    out["Times observed"] = C.sum(axis=1)
+    # current state = state of the newest observed month (a missed month if nothing since the previous one)
+    last = np.r_[pos[1:] != pos[:-1], True]
+    lp, lm, ls = pos[last], mnum[last], state[last]
+    cur_m = rd.year * 12 + rd.month - 1
+    cs = np.where(lm == cur_m, ls, np.where(lm < cur_m - 1, 2, ls))
+    arr = np.full(len(d), np.nan); arr[lp] = 1 - Mat[cs, 2]                  # P(pay next month) = 1 - P(missed)
+    d["Pay next month prob"] = arr
+    lab = np.array(PAY_STATES, dtype=object)
+    stt = np.full(len(d), "", dtype=object); stt[lp] = lab[cs]
+    d["Payment state"] = pd.Series(stt, index=d.index)
+    return out
+
+
 def add_payment_projection(d, hist, report_date):
     """Adds 'Avg paid day' and 'Projected payment': 'Paid' when a payment already landed this month,
     else the projected day in the report month. The main file's Last Paid Date is always one of the
     payment samples (e.g. December) plus every month column of an uploaded history (Nov, Oct, ...).
-    Returns a match report when a history is given (accounts not in the base file, closed ones, ...)."""
+    With a history it also runs the payment-state chain and returns a match report."""
     rd = pd.Timestamp(report_date)
     base_last = d["lastpaid"].reset_index(drop=True)
     base_day = base_last.dt.day
-    match = None
+    match, chain = None, None
     if hist is not None:
+        table = hist["table"]
         base_ids = pd.Index(d["acct"].astype(str))
-        h = hist.reindex(base_ids).reset_index(drop=True)
+        h = table.reindex(base_ids).reset_index(drop=True)
         n = h["n"].fillna(0)
         extra = base_last.notna() & (h["latest"].isna() | (base_last > h["latest"]))   # newer month than the history
         n_all = n + extra
         day_sum = h["avg_day"].fillna(0) * n + np.where(extra, base_day, 0)
         avg = pd.Series(np.where(n_all > 0, day_sum / n_all.replace(0, 1), np.nan))
         latest = pd.concat([h["latest"], base_last], axis=1).max(axis=1)   # newest paid date of either source
-        in_base = hist.index.intersection(base_ids)
+        in_base = table.index.intersection(base_ids)
         closed = d.loc[d["acct"].astype(str).isin(in_base), "Scope"].isin(["Closed", "Written off"])
         match = {"Matched accounts": len(in_base),
-                 "In payment history, not in base file (new, or closed and removed)": len(hist.index.difference(base_ids)),
+                 "In payment history, not in base file (new, or closed and removed)": len(table.index.difference(base_ids)),
                  "Matched but closed / written off in base": int(closed.sum()),
-                 "Base accounts with no payment history": len(base_ids.difference(hist.index))}
+                 "Base accounts with no payment history": len(base_ids.difference(table.index))}
+        chain = _payment_chain(d, table, hist.get("monthly"), rd)
     else:
         avg, latest = base_day, base_last
     has = avg.notna()
@@ -667,7 +738,7 @@ def add_payment_projection(d, hist, report_date):
     label = np.where(paid, "Paid", proj.dt.strftime("%d-%b"))
     d["Avg paid day"] = avg.astype("float32").to_numpy()
     d["Projected payment"] = pd.Series(np.where(has, label, ""), index=d.index)
-    return match
+    return {"match": match, "chain": chain}
 
 
 def _roll_dict(d, P, R):
@@ -702,7 +773,7 @@ def run_model(d_in: pd.DataFrame, P: dict, history=None):
     roll = _roll_dict(d, P, R)
     trim_memory()
     out = finalize(d, P, rd, roll)
-    out["pay_match"] = pm
+    out["pay_match"], out["pay_chain"] = pm["match"], pm["chain"]
     return out
 
 
@@ -1000,7 +1071,7 @@ def run_source(source, filename, P, profile, chunk_rows=CHUNK_ROWS, progress=Non
     roll = _roll_dict(d, P, R)
     trim_memory()
     out = finalize(d, P, rd, roll)
-    out["pay_match"] = pm
+    out["pay_match"], out["pay_chain"] = pm["match"], pm["chain"]
     return out
 
 
@@ -1050,6 +1121,40 @@ def scenario_analysis(res, sens=SENS_FACTORS):
         tbl[f"{P['scenario']} as % of POS"] = tbl[P["scenario"]] / tbl["Active POS (₹)"].replace(0, np.nan)
         out["by_" + key] = tbl.sort_values(P["scenario"], ascending=False).reset_index(drop=True)
     return out
+
+
+def markov_roll(res, horizon=12):
+    """Multi-month bucket projection (Markov chain) from the stressed roll matrix.
+    States: Current / 1-30 / 31-60 / 61+; 61+ is absorbing (no exits or cures are modelled)."""
+    d, P, R = res["df"], res["params"], res["roll"]
+    act = d["Active flag"].to_numpy() == 1
+    crank = d["crank"].to_numpy().astype(int)
+    pos = d["pos"].to_numpy(dtype=float)
+    st = R["stressed"].to_numpy()
+    flow61 = float(R["flow"]["Scenario flow rate (USED)"].iloc[2])
+    M = np.zeros((4, 4))
+    M[0, :3], M[1, :3] = st[0], st[1]
+    M[2, 2], M[2, 3] = 1 - flow61, flow61
+    M[3, 3] = 1.0
+    n0 = np.bincount(crank[act], minlength=4).astype(float)
+    p = np.bincount(crank[act], weights=pos[act], minlength=4)
+    n = n0.copy()
+    rows = []
+    for k in range(horizon + 1):
+        rows.append({"Month": k, "Current": n[0], "1-30": n[1], "31-60": n[2], "61+": n[3],
+                     "Bad (31+) accounts": n[2] + n[3], "POS (₹)": p.sum(), "Bad POS (₹)": p[2] + p[3],
+                     "Bad % of POS": (p[2] + p[3]) / p.sum() if p.sum() else 0.0})
+        n, p = n @ M, p @ M
+    try:                                                   # expected months to reach 61+ (fundamental matrix)
+        t = np.linalg.inv(np.eye(3) - M[:3, :3]) @ np.ones(3)
+    except np.linalg.LinAlgError:                           # a zero flow makes 31-60 absorbing
+        t = np.full(3, np.inf)
+    start = n0[:3] / n0[:3].sum() if n0[:3].sum() else np.array([1.0, 0.0, 0.0])
+    names = ["Current", "1-30", "31-60", "61+"]
+    return {"matrix": pd.DataFrame(M, index=[f"From {x}" for x in names], columns=[f"To {x}" for x in names]),
+            "projection": pd.DataFrame(rows),
+            "time_by_state": pd.DataFrame({"Bucket": names[:3], "Expected months to 61+": t}),
+            "expected_months": float(start @ t)}
 
 
 # ----------------------------------------------------------------------------- regions (for live Excel workbooks)
