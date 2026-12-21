@@ -119,7 +119,8 @@ if prof is not None:
 
     st.sidebar.header("2. Payment history (optional)")
     ph = st.sidebar.file_uploader("Payment history sheet", type=["csv", "parquet", "xlsx", "xlsm", "xls"], key="payhist",
-                                 help="AccountID + LAST_PAID_DATE, one row per payment. Projects this month's payment day and marks accounts already paid.")
+                                 help="AccountID plus paid-date columns (LAST_PAID_DATE, Nov Paid Date, Oct paid date, ...). "
+                                      "New month columns are picked up automatically. Projects this month's payment day and marks accounts already paid.")
     hist = None
     if ph is not None:
         hk = ("payhist", ph.name, ph.size)
@@ -379,6 +380,8 @@ with tabs[0]:
     with c1: st.subheader("Roll status"); show(T["Roll status"])
     with c2: st.subheader("Vintage (MOB band)"); show(T["MOB band"].astype({"MOB band": str}))
     st.subheader("Early-warning triggers"); show(T["Early warning"])
+    if res.get("pay_match"):
+        st.subheader("Payment history match"); show(pd.DataFrame({"Check": list(res["pay_match"]), "Accounts": list(res["pay_match"].values())}))
 
 # ------------------------------------------------------------------ Priority queue
 with tabs[1]:

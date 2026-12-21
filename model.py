@@ -364,27 +364,48 @@ def load_and_standardize(source, filename, chunk_rows=100_000, progress=None):
     return _finish(parts, info), info
 
 
+_MONTHS = {m: i for i, names in enumerate(
+    [("JAN", "JANUARY"), ("FEB", "FEBRUARY"), ("MAR", "MARCH"), ("APR", "APRIL"), ("MAY",), ("JUN", "JUNE"),
+     ("JUL", "JULY"), ("AUG", "AUGUST"), ("SEP", "SEPT", "SEPTEMBER"), ("OCT", "OCTOBER"), ("NOV", "NOVEMBER"), ("DEC", "DECEMBER")], 1)
+    for m in names}
+
+
+def _history_cols(columns):
+    """AccountID column and every paid-date column (LAST_PAID_DATE or any month column, e.g. 'Nov Paid Date',
+    'Dec paid date') - new month columns are picked up automatically. 'Average paid date' has no month token."""
+    mapping = map_columns(columns)
+    acct = mapping.get("acct")
+    dcols = list(dict.fromkeys(([mapping["lastpaid"]] if "lastpaid" in mapping else [])
+                              + [c for c in columns if c != acct and any(t in _MONTHS for t in re.split(r"[^A-Z0-9]+", str(c).upper()))]))
+    missing = ([] if acct else ["acct"]) + ([] if dcols else ["lastpaid"])
+    return acct, dcols, missing
+
+
+def _history_long(raw, acct, dcols):
+    """(AccountID, paid date) rows from one chunk, one pair per month column."""
+    a = _str(raw[acct])
+    return pd.concat([pd.DataFrame({"acct": a, "lastpaid": _date(raw[c])}) for c in dcols], ignore_index=True)
+
+
 def load_payment_history(source, filename, chunk_rows=CHUNK_ROWS):
-    """Per-account payment timing from an optional payment-history sheet: AccountID + LAST_PAID_DATE,
-    one row per payment. Returns (table, missing) - table is indexed by AccountID with avg_day,
-    latest and n; missing lists required columns that were not found."""
+    """Per-account payment timing from an optional payment-history sheet: AccountID plus paid-date columns
+    (LAST_PAID_DATE and/or month columns such as Nov / Oct / Sept Paid Date). Returns (table, missing) -
+    table is indexed by AccountID with avg_day, latest and n; missing lists required columns not found."""
     cols = peek_columns(source, filename)
     if cols is None:                                   # Excel: read in one go
         raw = load_raw(source, filename)
-        mapping = map_columns(list(raw.columns))
-        missing = [c for c in ("acct", "lastpaid") if c not in mapping]
+        acct, dcols, missing = _history_cols(list(raw.columns))
         if missing:
             return None, missing
-        parts = [pd.DataFrame({"acct": _str(raw[mapping["acct"]]), "lastpaid": _date(raw[mapping["lastpaid"]])})]
+        frames = [_history_long(raw, acct, dcols)]
     else:
-        mapping = map_columns(cols)
-        missing = [c for c in ("acct", "lastpaid") if c not in mapping]
+        acct, dcols, missing = _history_cols(cols)
         if missing:
             return None, missing
-        parts = (pd.DataFrame({"acct": _str(raw[mapping["acct"]]), "lastpaid": _date(raw[mapping["lastpaid"]])})
-                 for raw in iter_raw(source, filename, [mapping["acct"], mapping["lastpaid"]], chunk_rows))
+        frames = (_history_long(raw, acct, dcols)
+                  for raw in iter_raw(source, filename, list(dict.fromkeys([acct] + dcols)), chunk_rows))
     aggs = []
-    for h in parts:
+    for h in frames:
         h = h[(h["acct"] != "") & h["lastpaid"].notna()].drop_duplicates(["acct", "lastpaid"])   # shortcut: de-duped per chunk
         if len(h):
             h["day"] = h["lastpaid"].dt.day
@@ -392,7 +413,7 @@ def load_payment_history(source, filename, chunk_rows=CHUNK_ROWS):
     if not aggs:
         return pd.DataFrame(columns=["avg_day", "latest", "n"]), []
     a = pd.concat(aggs).groupby(level=0).agg(day_sum=("day_sum", "sum"), n=("n", "sum"), latest=("latest", "max"))
-    a["avg_day"] = (a["day_sum"] / a["n"]).round().clip(1, 31).astype(int)
+    a["avg_day"] = a["day_sum"] / a["n"]
     return a[["avg_day", "latest", "n"]], []
 
 
@@ -615,15 +636,28 @@ def _prob_fields(d, P, flow_used, avgF):
 
 def add_payment_projection(d, hist, report_date):
     """Adds 'Avg paid day' and 'Projected payment': 'Paid' when a payment already landed this month,
-    else the projected day in the report month. The main file's Last Paid Date is always used; an
-    uploaded payment history only sharpens the average day and can bring a newer paid date."""
+    else the projected day in the report month. The main file's Last Paid Date is always one of the
+    payment samples (e.g. December) plus every month column of an uploaded history (Nov, Oct, ...).
+    Returns a match report when a history is given (accounts not in the base file, closed ones, ...)."""
     rd = pd.Timestamp(report_date)
     base_last = d["lastpaid"].reset_index(drop=True)
     base_day = base_last.dt.day
+    match = None
     if hist is not None:
-        h = hist.reindex(pd.Index(d["acct"].astype(str))).reset_index(drop=True)
-        avg = h["avg_day"].fillna(base_day)
+        base_ids = pd.Index(d["acct"].astype(str))
+        h = hist.reindex(base_ids).reset_index(drop=True)
+        n = h["n"].fillna(0)
+        extra = base_last.notna() & (h["latest"].isna() | (base_last > h["latest"]))   # newer month than the history
+        n_all = n + extra
+        day_sum = h["avg_day"].fillna(0) * n + np.where(extra, base_day, 0)
+        avg = pd.Series(np.where(n_all > 0, day_sum / n_all.replace(0, 1), np.nan))
         latest = pd.concat([h["latest"], base_last], axis=1).max(axis=1)   # newest paid date of either source
+        in_base = hist.index.intersection(base_ids)
+        closed = d.loc[d["acct"].astype(str).isin(in_base), "Scope"].isin(["Closed", "Written off"])
+        match = {"Matched accounts": len(in_base),
+                 "In payment history, not in base file (new, or closed and removed)": len(hist.index.difference(base_ids)),
+                 "Matched but closed / written off in base": int(closed.sum()),
+                 "Base accounts with no payment history": len(base_ids.difference(hist.index))}
     else:
         avg, latest = base_day, base_last
     has = avg.notna()
@@ -633,6 +667,7 @@ def add_payment_projection(d, hist, report_date):
     label = np.where(paid, "Paid", proj.dt.strftime("%d-%b"))
     d["Avg paid day"] = avg.astype("float32").to_numpy()
     d["Projected payment"] = pd.Series(np.where(has, label, ""), index=d.index)
+    return match
 
 
 def _roll_dict(d, P, R):
@@ -663,10 +698,12 @@ def run_model(d_in: pd.DataFrame, P: dict, history=None):
     _roll_add(acc, d, P)
     R = _roll_stats(acc, P)
     _prob_fields(d, P, R["flow_used"], R["avgF"])
-    add_payment_projection(d, history, rd)
+    pm = add_payment_projection(d, history, rd)
     roll = _roll_dict(d, P, R)
     trim_memory()
-    return finalize(d, P, rd, roll)
+    out = finalize(d, P, rd, roll)
+    out["pay_match"] = pm
+    return out
 
 
 # ----------------------------------------------------------------------------- summaries
@@ -962,10 +999,12 @@ def run_source(source, filename, P, profile, chunk_rows=CHUNK_ROWS, progress=Non
     _roll_add(acc, d, P)
     R = _roll_stats(acc, P)
     _prob_fields(d, P, R["flow_used"], R["avgF"])
-    add_payment_projection(d, history, rd)
+    pm = add_payment_projection(d, history, rd)
     roll = _roll_dict(d, P, R)
     trim_memory()
-    return finalize(d, P, rd, roll)
+    out = finalize(d, P, rd, roll)
+    out["pay_match"] = pm
+    return out
 
 
 # ----------------------------------------------------------------------------- scenario analysis
