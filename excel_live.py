@@ -188,7 +188,7 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
     dn("RollSource", r, 2); rs_cell = r; r += 1
     ws.write(r, 1, "Priority-queue ranking basis", lab); ws.write(r, 2, P["queue_basis"], inp["txt"]); ws.write(r, 3, "Score x POS   or   POS at Risk", note)
     dn("QueueBasis", r, 2); qb_cell = r; r += 1
-    ws.write(r, 1, "Rows per queue sheet (fixed at generation)", lab); ws.write(r, 2, int(P["queue_n"]), cell["int"]); r += 2
+    ws.write(r, 1, "Queue sheets list every account of each segment, ranked at generation", lab); r += 2
     ws.data_validation(basis_cell, 2, basis_cell, 2, {"validate": "list", "source": ["Observed (Was -> Current)", "Projected month-end (assumes no further payment)"]})
     ws.data_validation(rs_cell, 2, rs_cell, 2, {"validate": "list", "source": [RS_LOCAL, RS_NAT]})
     ws.data_validation(qb_cell, 2, qb_cell, 2, {"validate": "list", "source": ["Score x POS", "POS at Risk"]})
@@ -849,40 +849,25 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
             ("Roll-forward probability", "Roll-fwd prob", "Prob", "pct"), ("POS at risk", "POS at risk", "PosAtRisk", "inr"),
             ("Early-warning flags", "Early-warning flags", "EwText", "txt"), ("Days since last paid", "Days since last paid", "DaysPaid", "int"),
             ("Next EMI due date", "Next EMI due", "Upcoming", "date"), ("Pre-due alert", "Pre-due alert", "PreDue", "txt"), ("Collection action", "Collection action", "Action", "txt")]
-    QN = int(P["queue_n"])
-    row_of = {a_: i + 1 for i, a_ in enumerate(d["acct"])} if live else {}
+    dd = res["df"]
     for seg in M.SEGMENT_ORDER:
         ws = S["Queue_" + seg.replace(" ", "_")]
-        qd = Q[seg].reset_index(drop=True)
+        qd = dd.loc[Q[seg], [q[0] for q in qmap if q[0] in dd.columns]]      # every account of the segment, ranked
         qm = [q for q in qmap if q[0] in qd.columns]
-        if live:
-            ws.write_formula(0, 0, f'="Top {QN} {seg} accounts by priority ("&QueueBasis&") - live: re-ranks when assumptions change"', sub, f"Top {QN} {seg} accounts by priority ({P['queue_basis']})")
-            ws.write(1, 0, "#", hdr); ws.write(1, 1, "Model row", hdr)
-            c_off = 2
-        else:
-            ws.write(0, 0, f"Top {len(qd)} {seg} accounts by priority ({P['queue_basis']})" + ttl_suffix, sub); c_off = 0
+        ws.write(0, 0, f"All {len(qd):,} {seg} accounts by priority ({P['queue_basis']})" + ttl_suffix, sub)
         for j, (_, h, _, _) in enumerate(qm):
-            ws.write(1, c_off + j, h, hdr)
-        for k in range(QN if live else len(qd)):
-            xr = k + 3
-            if live:
-                cached_row = row_of.get(qd["acct"].iloc[k], "") if k < len(qd) else ""
-                ws.write_number(2 + k, 0, k + 1, cell["int"])
-                ws.write_array_formula(2 + k, 1, 2 + k, 1, f'{{=IFERROR(MATCH(LARGE(IF(m_Segment="{seg}",m_PKey),$A{xr}),m_PKey,0),"")}}', cell["int"], cached_row)
-            for j, (src, _, mk, kd) in enumerate(qm):
-                v = qd[src].iloc[k] if k < len(qd) else None
-                cv = _serial(v) if kd == "date" else _cv(_py(v))
-                if live:
-                    ws.write_formula(2 + k, c_off + j, f'=IF($B{xr}="","",INDEX(m_{mk},$B{xr}))', cell[kd], cv)
-                elif cv == "":
-                    ws.write_blank(2 + k, c_off + j, None, cell[kd])
-                elif isinstance(cv, str):
-                    ws.write_string(2 + k, c_off + j, cv, cell[kd])
-                else:
-                    ws.write_number(2 + k, c_off + j, cv, cell[kd])
-        ws.set_column(0, 0, 5 if live else 14); ws.set_column(1, 1, 8 if live else 14); ws.set_column(c_off, c_off + len(qm) - 1, 14)
-        ws.set_column(c_off + len(qm) - 1, c_off + len(qm) - 1, 40)
-        ws.freeze_panes(2, c_off + 1); ws.autofilter(1, 0, 1 + (QN if live else len(qd)), c_off + len(qm) - 1)
+            ws.write(1, j, h, hdr)
+        for j, (src, _, mk, kd) in enumerate(qm):
+            s = qd[src]
+            if kd == "date":
+                vals = [None if _null(v) else _serial(v) for v in s]
+            elif kd in ("int", "inr", "dec", "pct"):
+                vals = [None if _null(v) else float(v) for v in s]
+            else:
+                vals = [None if _null(v) else str(v) for v in s]
+            ws.write_column(2, j, vals, cell[kd])
+        ws.set_column(0, len(qm) - 1, 14); ws.set_column(len(qm) - 1, len(qm) - 1, 40)
+        ws.freeze_panes(2, 0); ws.autofilter(1, 0, 1 + len(qd), len(qm) - 1)
 
     # ======================================================================= NOT SCORED (live workbook only)
     if live:

@@ -24,7 +24,7 @@ Scores every active loan account for collection risk from one base-data extract 
 |---|---|---|
 | **Live Excel model** | up to 100,000 accounts per workbook | `Assumptions` sheet drives *everything* by formula: Model, Summary, Roll_Rates, Scenario_Analysis, Customer_Lookup, By_*, Queue_*, Data_Quality. Change a yellow cell → whole workbook recalculates. |
 | **Regional live workbooks** | files above 100,000 accounts | One live workbook per State (large states split by cluster), built on demand. They use the portfolio-wide roll rates (switchable on their Assumptions sheet) so they tie to the national numbers. |
-| **National summary workbook** | any size, builds in seconds | Static values for the whole portfolio (all tables, scenarios, queues) + the assumptions used. |
+| **National summary workbook** | any size, about a minute at 1,000,000 accounts | Static values for the whole portfolio (all tables, scenarios, queues) + the assumptions used. |
 
 Tip: with a big live workbook set Excel to *Formulas → Calculation Options → Manual* while you change several assumptions, then press F9.
 

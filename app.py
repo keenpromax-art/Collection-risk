@@ -206,7 +206,6 @@ if prof is not None:
 
     with st.sidebar.expander("Priority queue"):
         P["queue_basis"] = st.selectbox("Rank accounts by", ["Score x POS", "POS at Risk"], key="qb")
-        P["queue_n"] = st.number_input("Accounts per queue sheet in Excel", 10, 5000, P["queue_n"], 50, key="qn")
 
 # ------------------------------------------------------------------ main
 st.title("Collection Risk Model")

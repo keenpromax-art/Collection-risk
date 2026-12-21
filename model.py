@@ -54,7 +54,7 @@ def default_params():
         "pre_due_days": 7, "pre_due_min": 25,
         "ew_points": 34, "stale_days": 45, "first_emi_mob": 3,
         "high_ticket": {"GEL": 250000, "SG": 70000}, "high_ticket_default": 250000,
-        "queue_basis": "Score x POS", "queue_n": 200,
+        "queue_basis": "Score x POS",
     }
 
 
@@ -814,15 +814,12 @@ def finalize(d, P, rd, roll, act_arr=None):
                     "Avg risk score": x["FINAL RISK SCORE"].mean() if len(x) else 0})
     T["Early warning"] = pd.DataFrame(ewr)
 
-    # priority queues (top-N per segment; no full sort of 1M rows)
+    # full priority list per segment (ranked row labels only - the Excel queue sheets list every account)
     Q = {}
-    cols = ["acct", "state", "zone", "cluster", "branch", "fo", "cust_name", "mobile", "product", "scheme", "bucket", "dpd", "pos", "tarr",
-            "EMIs in arrears", "roll_final", "FINAL RISK SCORE", "Risk tier", "Roll-forward probability", "POS at risk",
-            "Early-warning flags", "Days since last paid", "Avg paid day", "Projected payment", "Next EMI due date", "Pre-due alert", "Collection action"]
-    cols = [c for c in cols if c in d.columns]
+    seg_vals = a["Segment"].to_numpy(dtype=object); pri = a["Priority index"].to_numpy(); aidx = a.index.to_numpy()
     for seg in SEGMENT_ORDER:
-        top = a.loc[a["Segment"] == seg, "Priority index"].nlargest(P["queue_n"])
-        Q[seg] = d.loc[top.index, cols]
+        m = seg_vals == seg
+        Q[seg] = aidx[m][np.argsort(-pri[m], kind="stable")]
 
     # data-quality
     dq = []
