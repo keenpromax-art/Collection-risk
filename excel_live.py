@@ -372,6 +372,7 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
         V("ArrPct", "Arrears % POS", "dq", 9, "pct", d["Arrears % POS"]); V("PosLoan", "POS % Loan", "dq", 9, "pct", d["POS % Loan"])
         V("LastPaid", "Last Paid Date", "pay", 12, "date", g("lastpaid")); V("CurDue", "Current Month Due Date", "pay", 12, "date", g("cur_due"))
         V("NextDue", "Next Month Due Date", "pay", 12, "date", g("next_due")); V("Late", "Last Pmt Lateness (days)", "pay", 10, "int", d["Last payment lateness (days)"])
+        V("AvgPayDay", "Avg Paid Day", "pay", 8, "int", g("Avg paid day")); V("ProjPay", "Projected Payment", "pay", 12, "txt", g("Projected payment"))
         V("Scope", "Scope", "scope", 24, "txt", d["Scope"]); V("Active", "Active Flag", "scope", 7, "int", d["Active flag"])
         V("Segment", "Segment", "scope", 14, "txt", d["Segment"]); V("Bad", "Bad Loan Flag", "scope", 7, "int", d["Bad loan flag"])
         # ---- calculated: ranks and payment timing

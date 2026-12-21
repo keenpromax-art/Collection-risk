@@ -12,6 +12,7 @@ import datetime as dt
 import numpy as np
 import pandas as pd
 
+CHUNK_ROWS = 50_000          # rows per read chunk - the raw CSV chunk is the biggest transient, so keep it small
 BUCKETS = ["Current", "1-30", "31-60"]
 RANK = {b: i for i, b in enumerate(BUCKETS)}
 SEGMENT = {"Current": "Current", "1-30": "Watchlist 1-30", "31-60": "Bad Loan"}
@@ -363,6 +364,38 @@ def load_and_standardize(source, filename, chunk_rows=100_000, progress=None):
     return _finish(parts, info), info
 
 
+def load_payment_history(source, filename, chunk_rows=CHUNK_ROWS):
+    """Per-account payment timing from an optional payment-history sheet: AccountID + LAST_PAID_DATE,
+    one row per payment. Returns (table, missing) - table is indexed by AccountID with avg_day,
+    latest and n; missing lists required columns that were not found."""
+    cols = peek_columns(source, filename)
+    if cols is None:                                   # Excel: read in one go
+        raw = load_raw(source, filename)
+        mapping = map_columns(list(raw.columns))
+        missing = [c for c in ("acct", "lastpaid") if c not in mapping]
+        if missing:
+            return None, missing
+        parts = [pd.DataFrame({"acct": _str(raw[mapping["acct"]]), "lastpaid": _date(raw[mapping["lastpaid"]])})]
+    else:
+        mapping = map_columns(cols)
+        missing = [c for c in ("acct", "lastpaid") if c not in mapping]
+        if missing:
+            return None, missing
+        parts = (pd.DataFrame({"acct": _str(raw[mapping["acct"]]), "lastpaid": _date(raw[mapping["lastpaid"]])})
+                 for raw in iter_raw(source, filename, [mapping["acct"], mapping["lastpaid"]], chunk_rows))
+    aggs = []
+    for h in parts:
+        h = h[(h["acct"] != "") & h["lastpaid"].notna()].drop_duplicates(["acct", "lastpaid"])   # shortcut: de-duped per chunk
+        if len(h):
+            h["day"] = h["lastpaid"].dt.day
+            aggs.append(h.groupby("acct").agg(day_sum=("day", "sum"), n=("day", "size"), latest=("lastpaid", "max")))
+    if not aggs:
+        return pd.DataFrame(columns=["avg_day", "latest", "n"]), []
+    a = pd.concat(aggs).groupby(level=0).agg(day_sum=("day_sum", "sum"), n=("n", "sum"), latest=("latest", "max"))
+    a["avg_day"] = (a["day_sum"] / a["n"]).round().clip(1, 31).astype(int)
+    return a[["avg_day", "latest", "n"]], []
+
+
 def detect_report_date(d):
     cands = [d["lastpaid"].max(), d["closed_date"].max()]
     cands = [c for c in cands if pd.notna(c)]
@@ -580,6 +613,20 @@ def _prob_fields(d, P, flow_used, avgF):
     d["Pre-due alert"] = pd.Categorical.from_codes((act & (dtn >= 0) & (dtn <= P["pre_due_days"]) & (final >= P["pre_due_min"])).astype(int), ["", "Call now"])
 
 
+def add_payment_projection(d, hist, report_date):
+    """Adds 'Avg paid day' and 'Projected payment': 'Paid' when a payment already landed this month,
+    else the projected day in the report month (blank when the account has no history)."""
+    rd = pd.Timestamp(report_date)
+    h = hist.reindex(pd.Index(d["acct"].astype(str)))
+    has = h["avg_day"].notna()
+    day = h["avg_day"].clip(upper=rd.days_in_month).fillna(1).astype(int)
+    proj = pd.to_datetime(pd.DataFrame({"year": rd.year, "month": rd.month, "day": day.to_numpy()}), errors="coerce")
+    paid = has & (h["latest"].dt.year == rd.year) & (h["latest"].dt.month == rd.month)
+    label = np.where(paid, "Paid", proj.dt.strftime("%d-%b"))
+    d["Avg paid day"] = h["avg_day"].astype("float32").to_numpy()
+    d["Projected payment"] = pd.Series(np.where(has, label, ""), index=d.index)
+
+
 def _roll_dict(d, P, R):
     """The roll-rate result block (matrices, flow table, POS-weighted flow)."""
     act, crank, wrank, _ = _counts(d)
@@ -600,7 +647,7 @@ def _roll_dict(d, P, R):
     }
 
 
-def run_model(d_in: pd.DataFrame, P: dict):
+def run_model(d_in: pd.DataFrame, P: dict, history=None):
     d = d_in.copy(deep=False)                       # shares the input columns; only new columns are added
     rd = pd.Timestamp(P["report_date"] or detect_report_date(d))
     _score(d, P, rd)
@@ -608,6 +655,8 @@ def run_model(d_in: pd.DataFrame, P: dict):
     _roll_add(acc, d, P)
     R = _roll_stats(acc, P)
     _prob_fields(d, P, R["flow_used"], R["avgF"])
+    if history is not None:
+        add_payment_projection(d, history, rd)
     roll = _roll_dict(d, P, R)
     trim_memory()
     return finalize(d, P, rd, roll)
@@ -725,7 +774,7 @@ def finalize(d, P, rd, roll, act_arr=None):
     Q = {}
     cols = ["acct", "state", "zone", "cluster", "branch", "fo", "cust_name", "mobile", "product", "scheme", "bucket", "dpd", "pos", "tarr",
             "EMIs in arrears", "roll_final", "FINAL RISK SCORE", "Risk tier", "Roll-forward probability", "POS at risk",
-            "Early-warning flags", "Days since last paid", "Next EMI due date", "Pre-due alert", "Collection action"]
+            "Early-warning flags", "Days since last paid", "Avg paid day", "Projected payment", "Next EMI due date", "Pre-due alert", "Collection action"]
     cols = [c for c in cols if c in d.columns]
     for seg in SEGMENT_ORDER:
         top = a.loc[a["Segment"] == seg, "Priority index"].nlargest(P["queue_n"])
@@ -755,9 +804,6 @@ def finalize(d, P, rd, roll, act_arr=None):
 
 
 # ----------------------------------------------------------------------------- streaming pipeline (big files)
-CHUNK_ROWS = 50_000          # rows per read chunk - the raw CSV chunk is the biggest transient, so keep it small
-
-
 def profile_of(d):
     """The small pre-run profile (settings screen / data check) from an already-loaded frame."""
     return {"rows": len(d), "rows_in": len(d), "mask": None, "cats": {},
@@ -878,7 +924,7 @@ def _assemble(out, used):
     return pd.DataFrame(data, copy=False)
 
 
-def run_source(source, filename, P, profile, chunk_rows=CHUNK_ROWS, progress=None):
+def run_source(source, filename, P, profile, chunk_rows=CHUNK_ROWS, progress=None, history=None):
     """Streaming equivalent of load_and_standardize + run_model for CSV / Parquet files.
     Reads the file once in chunks, scores each chunk and compiles the result into a
     preallocated buffer, so only one chunk is held in memory on top of the result."""
@@ -909,6 +955,8 @@ def run_source(source, filename, P, profile, chunk_rows=CHUNK_ROWS, progress=Non
     _roll_add(acc, d, P)
     R = _roll_stats(acc, P)
     _prob_fields(d, P, R["flow_used"], R["avgF"])
+    if history is not None:
+        add_payment_projection(d, history, rd)
     roll = _roll_dict(d, P, R)
     trim_memory()
     return finalize(d, P, rd, roll)

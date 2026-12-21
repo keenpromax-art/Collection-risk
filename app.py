@@ -116,7 +116,27 @@ if prof is not None:
     auto_date = prof["report_date"]
     P["report_date"] = st.sidebar.date_input("Report date (data as-of)", value=auto_date,
                                               help="Auto-detected from the latest Last Paid / Closed date. Change if your extract is as of another day.")
-    st.sidebar.header("2. Settings (optional)")
+
+    st.sidebar.header("2. Payment history (optional)")
+    ph = st.sidebar.file_uploader("Payment history sheet", type=["csv", "parquet", "xlsx", "xlsm", "xls"], key="payhist",
+                                 help="AccountID + LAST_PAID_DATE, one row per payment. Projects this month's payment day and marks accounts already paid.")
+    hist = None
+    if ph is not None:
+        hk = ("payhist", ph.name, ph.size)
+        if st.session_state.get("payhist_key") != hk:
+            clear_results()
+            with st.spinner("Reading payment history ..."):
+                h, missing = model.load_payment_history(ph, ph.name)
+            st.session_state.update(payhist_key=hk, payhist=h, payhist_missing=missing)
+        hist = st.session_state.get("payhist")
+        if hist is None:
+            st.sidebar.error("Needs AccountID and LAST_PAID_DATE columns: " + ", ".join(st.session_state.get("payhist_missing") or []))
+        else:
+            st.sidebar.caption(f"{len(hist):,} accounts · {int(hist['n'].sum()):,} paid dates")
+    elif st.session_state.get("payhist_key") is not None:
+        st.session_state.pop("payhist", None); st.session_state.pop("payhist_key", None)
+
+    st.sidebar.header("3. Settings (optional)")
     sig = hashlib.md5((str(source) + str(prof["rows"])).encode()).hexdigest()[:8]
 
     with st.sidebar.expander("Scoring weights (auto-normalised to 100%)"):
@@ -230,7 +250,7 @@ with st.expander("Data check - column mapping, missing columns, status mix"):
 if st.button("🚀 Generate model", type="primary"):
     clear_results()
     with st.spinner(f"Scoring {prof['rows']:,} accounts ..."):
-        res = model.run_source(up, up.name, P, prof) if std is None else model.run_model(std, P)
+        res = model.run_source(up, up.name, P, prof, history=hist) if std is None else model.run_model(std, P, history=hist)
         sa = model.scenario_analysis(res)
         model.trim_memory()
     st.session_state.update(res=res, sa=sa, info=info, generated=dt.datetime.now(), source=source, files={})
@@ -303,7 +323,8 @@ with st.expander("📥 Excel models & downloads", expanded=True):
                         ("cust_name", "Customer Name"), ("mobile", "Mobile"), ("product", "Product"), ("scheme", "Scheme"), ("bucket", "Current Bucket"), ("dpd", "DPD"),
                         ("pos", "POS"), ("tarr", "Total Arrears"), ("FINAL RISK SCORE", "Final Risk Score"), ("Risk tier", "Risk Tier"),
                         ("Roll-forward probability", "Roll-Fwd Probability"), ("POS at risk", "POS At Risk"), ("Priority index", "Priority Index"),
-                        ("Early-warning flags", "Early-Warning Flags"), ("Pre-due alert", "Pre-Due Alert"), ("Collection action", "Collection Action"), ("Scope", "Scope")]
+                        ("Early-warning flags", "Early-Warning Flags"), ("Pre-due alert", "Pre-Due Alert"), ("Avg paid day", "Avg Paid Day"),
+                        ("Projected payment", "Projected Payment"), ("Collection action", "Collection Action"), ("Scope", "Scope")]
                 cols = [c for c in cols if c[0] in D.columns]
                 bio = io.BytesIO()
                 D[[c[0] for c in cols]].rename(columns=dict(cols)).to_csv(bio, index=False, encoding="utf-8-sig",
@@ -386,7 +407,8 @@ with tabs[1]:
              ("mobile", "Mobile"), ("product", "Product"), ("scheme", "Scheme"), ("bucket", "Bucket"), ("dpd", "DPD"), ("pos", "POS (₹)"),
              ("tarr", "Total arrears (₹)"), ("EMIs in arrears", "EMIs in arrears"), ("roll_final", "Roll rate"), ("FINAL RISK SCORE", "Final score"),
              ("Risk tier", "Risk tier"), ("Roll-forward probability", "Roll-fwd prob"), ("POS at risk", "POS at risk (₹)"), ("Early-warning flags", "Early-warning flags"),
-             ("Days since last paid", "Days since paid"), ("Pre-due alert", "Pre-due alert"), ("Collection action", "Collection action")]
+             ("Days since last paid", "Days since paid"), ("Avg paid day", "Avg paid day"), ("Projected payment", "Projected payment"),
+             ("Pre-due alert", "Pre-due alert"), ("Collection action", "Collection action")]
     qcols = [(a_, b_) for a_, b_ in qcols if a_ in D.columns]
     sub = D.loc[m, [a_ for a_, _ in qcols] + ["Priority index"]]
     top = sub.nlargest(topn, "Priority index")
@@ -446,10 +468,12 @@ with tabs[2]:
         with y_:
             st.markdown("**Payment behaviour**")
             nd = row["Next EMI due date"]
-            kv_table(pd.DataFrame({"": ["Last paid", "Days since last paid", "Last payment lateness", "Current month due date", "Next EMI due", "Days to next due"],
+            kv_table(pd.DataFrame({"": ["Last paid", "Days since last paid", "Last payment lateness", "Current month due date", "Next EMI due", "Days to next due",
+                                        "Avg paid day", "Projected payment"],
                                    " ": [f"{row['lastpaid']:%d-%b-%Y}" if pd.notna(row["lastpaid"]) else "never / blank", f"{row['Days since last paid']:.0f}",
                                          f"{row['Last payment lateness (days)']:.0f} days", f"{row['cur_due']:%d-%b-%Y}" if pd.notna(row["cur_due"]) else "",
-                                         f"{nd:%d-%b-%Y}" if pd.notna(nd) else "overdue", "" if pd.isna(row["Days to next due"]) else f"{row['Days to next due']:.0f}"]}))
+                                         f"{nd:%d-%b-%Y}" if pd.notna(nd) else "overdue", "" if pd.isna(row["Days to next due"]) else f"{row['Days to next due']:.0f}",
+                                         "" if pd.isna(row.get("Avg paid day")) else f"{row['Avg paid day']:.0f}", row.get("Projected payment", "")]}))
         if scored:
             w = np.array([PP["weights"][k] for k, _ in model.COMPONENTS], float); w = w / w.sum()
             bd = pd.DataFrame({"Component": [n for _, n in model.COMPONENTS], "Score (0-100)": [row[k] for k, _ in model.COMPONENTS],

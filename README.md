@@ -15,6 +15,7 @@ Scores every active loan account for collection risk from one base-data extract 
 
 * **Tables:** State, Zone, Cluster, Branch and Field-officer risk tables - location is always in **separate columns** (Field officer → Branch → Cluster → Zone → State).
 * **Scenario analysis:** POS at risk under every scenario, a stress-factor sensitivity grid, by zone and by state.
+* **Payment history (optional):** upload a sheet of AccountID + LAST_PAID_DATE rows (one per payment) and each account gets its average paid day, this month's projected payment day, and **Paid** when a payment already landed this month.
 * **Customer lookup** in the app (Zone → Cluster → Branch → Product → Loan ID, or type an AccountID) and in Excel.
 
 ## Excel outputs
