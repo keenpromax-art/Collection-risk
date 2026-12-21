@@ -615,15 +615,23 @@ def _prob_fields(d, P, flow_used, avgF):
 
 def add_payment_projection(d, hist, report_date):
     """Adds 'Avg paid day' and 'Projected payment': 'Paid' when a payment already landed this month,
-    else the projected day in the report month (blank when the account has no history)."""
+    else the projected day in the report month. The main file's Last Paid Date is always used; an
+    uploaded payment history only sharpens the average day and can bring a newer paid date."""
     rd = pd.Timestamp(report_date)
-    h = hist.reindex(pd.Index(d["acct"].astype(str)))
-    has = h["avg_day"].notna()
-    day = h["avg_day"].clip(upper=rd.days_in_month).fillna(1).astype(int)
+    base_last = d["lastpaid"].reset_index(drop=True)
+    base_day = base_last.dt.day
+    if hist is not None:
+        h = hist.reindex(pd.Index(d["acct"].astype(str))).reset_index(drop=True)
+        avg = h["avg_day"].fillna(base_day)
+        latest = pd.concat([h["latest"], base_last], axis=1).max(axis=1)   # newest paid date of either source
+    else:
+        avg, latest = base_day, base_last
+    has = avg.notna()
+    day = avg.clip(upper=rd.days_in_month).fillna(1).astype(int)
     proj = pd.to_datetime(pd.DataFrame({"year": rd.year, "month": rd.month, "day": day.to_numpy()}), errors="coerce")
-    paid = has & (h["latest"].dt.year == rd.year) & (h["latest"].dt.month == rd.month)
+    paid = has & (latest.dt.year == rd.year) & (latest.dt.month == rd.month)
     label = np.where(paid, "Paid", proj.dt.strftime("%d-%b"))
-    d["Avg paid day"] = h["avg_day"].astype("float32").to_numpy()
+    d["Avg paid day"] = avg.astype("float32").to_numpy()
     d["Projected payment"] = pd.Series(np.where(has, label, ""), index=d.index)
 
 
@@ -655,8 +663,7 @@ def run_model(d_in: pd.DataFrame, P: dict, history=None):
     _roll_add(acc, d, P)
     R = _roll_stats(acc, P)
     _prob_fields(d, P, R["flow_used"], R["avgF"])
-    if history is not None:
-        add_payment_projection(d, history, rd)
+    add_payment_projection(d, history, rd)
     roll = _roll_dict(d, P, R)
     trim_memory()
     return finalize(d, P, rd, roll)
@@ -955,8 +962,7 @@ def run_source(source, filename, P, profile, chunk_rows=CHUNK_ROWS, progress=Non
     _roll_add(acc, d, P)
     R = _roll_stats(acc, P)
     _prob_fields(d, P, R["flow_used"], R["avgF"])
-    if history is not None:
-        add_payment_projection(d, history, rd)
+    add_payment_projection(d, history, rd)
     roll = _roll_dict(d, P, R)
     trim_memory()
     return finalize(d, P, rd, roll)

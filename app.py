@@ -123,18 +123,18 @@ if prof is not None:
     hist = None
     if ph is not None:
         hk = ("payhist", ph.name, ph.size)
-        if st.session_state.get("payhist_key") != hk:
+        if st.session_state.get("payhist_signature") != hk:
             clear_results()
             with st.spinner("Reading payment history ..."):
                 h, missing = model.load_payment_history(ph, ph.name)
-            st.session_state.update(payhist_key=hk, payhist=h, payhist_missing=missing)
-        hist = st.session_state.get("payhist")
+            st.session_state.update(payhist_signature=hk, payhist_data=h, payhist_missing=missing)
+        hist = st.session_state.get("payhist_data")
         if hist is None:
             st.sidebar.error("Needs AccountID and LAST_PAID_DATE columns: " + ", ".join(st.session_state.get("payhist_missing") or []))
         else:
             st.sidebar.caption(f"{len(hist):,} accounts · {int(hist['n'].sum()):,} paid dates")
-    elif st.session_state.get("payhist_key") is not None:
-        st.session_state.pop("payhist", None); st.session_state.pop("payhist_key", None)
+    elif st.session_state.get("payhist_signature") is not None:
+        st.session_state.pop("payhist_data", None); st.session_state.pop("payhist_signature", None)
 
     st.sidebar.header("3. Settings (optional)")
     sig = hashlib.md5((str(source) + str(prof["rows"])).encode()).hexdigest()[:8]
