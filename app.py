@@ -362,6 +362,20 @@ with tabs[0]:
     r2[2].metric("POS-weighted avg score", f"{K['POS-weighted avg risk score']:.1f}")
     r2[3].metric("POS at risk next month", f"₹{K['POS at risk next month (₹)']/1e7:,.2f} Cr")
     r2[4].metric("Bad loan POS", f"₹{K['Bad loan POS (₹)']/1e5:,.1f} L")
+    st.subheader("Payment projection")
+    pp = D.loc[ACT]
+    paid = pp["Projected payment"] == "Paid"
+    pc1, pc2 = st.columns([3, 2])
+    with pc1:
+        st.caption("Active accounts by expected payment day this month")
+        dy = pp.loc[pp["Avg paid day"].notna()].assign(Day=lambda x: x["Avg paid day"].round().astype(int))
+        g = dy.groupby("Day").agg(Accounts=("acct", "size"), Paid=("Projected payment", lambda s: int((s == "Paid").sum())))
+        g["Expected"] = g["Accounts"] - g["Paid"]
+        st.bar_chart(g[["Paid", "Expected"]], height=240)
+    with pc2:
+        st.metric("Paid this month", f"{int(paid.sum()):,}", f"{paid.mean():.1%} of active" if len(pp) else "", delta_color="off")
+        st.metric("Expected later", f"{int((~paid & pp['Avg paid day'].notna()).sum()):,}")
+        st.metric("No paid date", f"{int(pp['Avg paid day'].isna().sum()):,}")
     ca, cb = st.columns([3, 2])
     with ca:
         st.subheader("Bucket summary"); show(T["Bucket"])
@@ -382,20 +396,7 @@ with tabs[0]:
     st.subheader("Early-warning triggers"); show(T["Early warning"])
     if res.get("pay_match"):
         st.subheader("Payment history match"); show(pd.DataFrame({"Check": list(res["pay_match"]), "Accounts": list(res["pay_match"].values())}))
-    st.subheader("Payment projection")
-    pp = D.loc[ACT]
-    paid = pp["Projected payment"] == "Paid"
-    pc1, pc2 = st.columns([3, 2])
-    with pc1:
-        st.caption("Active accounts by expected payment day this month")
-        dy = pp.loc[pp["Avg paid day"].notna()].assign(Day=lambda x: x["Avg paid day"].round().astype(int))
-        g = dy.groupby("Day").agg(Accounts=("acct", "size"), Paid=("Projected payment", lambda s: int((s == "Paid").sum())))
-        g["Expected"] = g["Accounts"] - g["Paid"]
-        st.bar_chart(g[["Paid", "Expected"]], height=240)
-    with pc2:
-        st.metric("Paid this month", f"{int(paid.sum()):,}", f"{paid.mean():.1%} of active" if len(pp) else "", delta_color="off")
-        st.metric("Expected later", f"{int((~paid & pp['Avg paid day'].notna()).sum()):,}")
-        st.metric("No paid date", f"{int(pp['Avg paid day'].isna().sum()):,}")
+
 
 # ------------------------------------------------------------------ Priority queue
 with tabs[1]:
