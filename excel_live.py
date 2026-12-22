@@ -670,10 +670,12 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
           "Avg risk score": lambda xr, rv, l: f"=IFERROR(AVERAGEIFS(m_Final,m_{ewmap[rv['Flag']]},1),0)"}
     r = ftable(ws, r, 1, "7. Early-warning triggers", T["Early warning"], fe, {k_: "int" for k_ in ["Accounts flagged", "Of which bad", "Of which 1-30", "Flagged but Current"]})
     ch = wb.add_chart({"type": "column"}); ch.set_title({"name": "POS by bucket (₹)"}); ch.set_legend({"none": True})
-    ch.add_series({"categories": ["Summary", b0 + 2, 1, b0 + 4, 1], "values": ["Summary", b0 + 2, 5, b0 + 4, 5], "fill": {"color": "#2E75B6"}})
+    ch.add_series({"categories": ["Summary", b0 + 2, 1, b0 + 4, 1], "values": ["Summary", b0 + 2, 5, b0 + 4, 5], "fill": {"color": "#2E75B6"},
+                   "data_labels": {"value": True}})
     ws.insert_chart(3, 8, ch, {"x_scale": 1.1, "y_scale": 1.0})
     ch2 = wb.add_chart({"type": "column"}); ch2.set_title({"name": "Active accounts by risk tier"}); ch2.set_legend({"none": True})
-    ch2.add_series({"categories": ["Summary", t0 + 2, 1, t0 + 5, 1], "values": ["Summary", t0 + 2, 5, t0 + 5, 5], "fill": {"color": "#C55A11"}})
+    ch2.add_series({"categories": ["Summary", t0 + 2, 1, t0 + 5, 1], "values": ["Summary", t0 + 2, 5, t0 + 5, 5], "fill": {"color": "#C55A11"},
+                    "data_labels": {"value": True}})
     ws.insert_chart(19, 8, ch2, {"x_scale": 1.1, "y_scale": 1.0})
 
     # ======================================================================= THIS MONTH
@@ -740,6 +742,17 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
     r = ftable(ws, r, 1, "10. Risk drivers - POS-weighted share of the base score", T["Risk drivers"], {}, {"Weight": "pct", "Share of score": "pct"})
     if "Vintage" in T:
         r = ftable(ws, r, 1, "11. Vintage - bad rate by disbursal cohort and MOB band", T["Vintage"], {}, {"Bad rate": "pct"})
+    r0 = r
+    r = ftable(ws, r, 1, "12. Payment projection - accounts by expected payment day", T["Payment projection"], {}, {"Day": "int"})
+    npp = len(T["Payment projection"])
+    if npp:
+        chp = wb.add_chart({"type": "column", "subtype": "stacked"})
+        chp.set_title({"name": "Payment projection - accounts by expected day"})
+        chp.set_legend({"position": "bottom"})
+        cat = ["This_Month", r0 + 2, 0, r0 + 1 + npp, 0]
+        chp.add_series({"name": "Paid", "categories": cat, "values": ["This_Month", r0 + 2, 1, r0 + 1 + npp, 1], "fill": {"color": "#2E75B6"}})
+        chp.add_series({"name": "Expected", "categories": cat, "values": ["This_Month", r0 + 2, 2, r0 + 1 + npp, 2], "fill": {"color": "#9DC3E6"}})
+        ws.insert_chart(3, 10, chp, {"x_scale": 1.3, "y_scale": 1.1})
 
     # ======================================================================= GEOGRAPHY (location in separate columns)
     gparts = {"State": [("State", "State")], "Zone": [("Zone", "Zone")], "Cluster": [("Cluster", "Cluster"), ("Zone", "Zone")],
@@ -858,10 +871,26 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
             return _cv(_py(v))
         put(0, 1, "s", "CUSTOMER LOOKUP" + ttl_suffix, title)
         if guide:
-            put(1, 1, "s", "Pick or type an AccountID in the yellow cell - everything below is looked up live from the Model sheet and recalculates with the assumptions."
+            put(1, 1, "s", "Pick or type an AccountID in the yellow cell, or narrow down with the lists on the right - everything below is looked up live from the Model sheet."
                            + (" Only accounts in this regional workbook can be found." if region else ""), note)
         put(2, 1, "s", "AccountID", labb); put(2, 2, "i", str(d["acct"].iloc[li]), inp["txt"])
         put(2, 4, "f", '=IF(LookupRow="","AccountID not found in this workbook","Found (Model row "&LookupRow&")")', note, f"Found (Model row {li + 1})")
+        # cascade pickers (right of the AccountID box): Zone -> Cluster -> Branch -> Product -> Loan
+        # the lists are Excel 365 dynamic arrays (hidden helper columns); the AccountID box above always works on its own
+        ws.set_column(9, 9, 16); ws.set_column(10, 10, 28); ws.set_column(11, 11, 2); ws.set_column(12, 22, 18, None, {"hidden": True})
+        put(2, 9, "s", "or narrow by", labb)
+        levels = [("Zone", 2, "m_Zone", 'm_Zone<>""'),
+                  ("Cluster", 3, "m_Cluster", '(m_Zone=$K$3)*(m_Cluster<>"")'),
+                  ("Branch", 4, "m_Branch", '(m_Cluster=$K$4)*(m_Branch<>"")'),
+                  ("Product", 5, "m_Product", '(m_Branch=$K$5)*(m_Product<>"")'),
+                  ("Loan", 6, "m_Acct", '(m_Product=$K$6)*(m_Branch=$K$5)*(m_Acct<>"")')]
+        for lab_, r_, name, crit in levels:
+            put(r_, 9, "s", lab_, lab); put(r_, 10, "i", "", inp["txt"])
+        put(7, 9, "s", "Lookup ID", lab); put(7, 10, "f", '=IF(K7<>"",K7,C3)', cell["txt"], "")
+        for j, (lab_, r_, name, crit) in enumerate(levels):
+            ws.data_validation(r_, 10, r_, 10, {"validate": "list", "source": f"=${CN(18 + j)}$61:${CN(18 + j)}$110",
+                                                "error_type": "information", "error_title": "Pick from the list",
+                                                "error_message": "Choose one of the values shown, or type it exactly."})
         put(3, 1, "s", "Model row (helper)", lab); put(3, 2, "f", '=IFERROR(MATCH(LookupID,m_Acct,0),"")', cell["int"], li + 1)
         lk = lambda key: f'=IF(LookupRow="","",IF(INDEX(m_{key},LookupRow)="","",INDEX(m_{key},LookupRow)))'
         blocks = [
@@ -913,7 +942,13 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
                 ws.write_string(r_, c_, a[0], a[1])
             else:
                 ws.write_formula(r_, c_, a[0], a[1], a[2])
-        wb.define_name("LookupID", "=Customer_Lookup!$C$3"); wb.define_name("LookupRow", "=Customer_Lookup!$C$4")
+        # cascade helper lists - written after the cells above and row by row, because constant_memory needs rows in order
+        for j, (lab_, r_, name, crit) in enumerate(levels):
+            ws.write_dynamic_array_formula(60, 12 + j, 60, 12 + j, f"=_xlfn.UNIQUE(_xlfn._xlws.FILTER({name},{crit}))", None)
+        for k in range(50):                            # mirror the spills into plain ranges for data validation
+            for j in range(len(levels)):
+                ws.write_formula(60 + k, 18 + j, f'=IFERROR(INDEX(${CN(12 + j)}$61#,ROW()-60),"")', None)
+        wb.define_name("LookupID", "=Customer_Lookup!$K$8"); wb.define_name("LookupRow", "=Customer_Lookup!$C$4")
         ws.data_validation(2, 2, 2, 2, {"validate": "list", "source": "=m_Acct", "error_type": "information", "error_title": "Not in list",
                                         "error_message": "AccountID not found in the list - the lookup will say so."})
         ws.conditional_format(23, 5, 23, 5, {"type": "no_blanks", "format": wb.add_format({"bold": True})})
@@ -937,6 +972,8 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
         ws.write(0, 0, f"All {len(qd):,} {seg} accounts by priority ({P['queue_basis']})" + ttl_suffix, sub)
         for j, (_, h, _, _) in enumerate(qm):
             ws.write(1, j, h, hdr)
+        if not len(qd):
+            ws.write(2, 0, "No accounts in this segment for this workbook.", lab)
         for j, (src, _, mk, kd) in enumerate(qm):
             s = qd[src]
             if kd == "date":

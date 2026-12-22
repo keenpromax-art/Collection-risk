@@ -53,7 +53,7 @@ def default_params():
         "fallback_flow": [0.21, 0.80],             # used only if a Was-bucket row has no accounts
         "pre_due_days": 7, "pre_due_min": 25,
         "ew_points": 34, "stale_days": 45, "first_emi_mob": 3,
-        "high_ticket": {"GEL": 250000, "SG": 70000}, "high_ticket_default": 250000,
+        "high_ticket": {"GEL": 250000, "SG": 50000}, "high_ticket_default": 250000,
         "queue_basis": "Score x POS",
     }
 
@@ -789,9 +789,9 @@ METRICS = ["Active accounts", "POS (₹)", "1-30 accounts", "Bad accounts", "Bad
            "Bad POS (₹)", "Bad POS %", "Avg risk score", "POS at risk (₹)", "Critical accounts"]
 GEO_LABELS = {"zone": "Zone", "state": "State", "cluster": "Cluster", "branch": "Branch", "fo": "Field Officer ID"}
 # table -> (grouping keys, location attributes shown next to it, in display order)
-GEO_SPEC = {"State": (["state"], ["zone"]), "Zone": (["zone"], []), "Cluster": (["zone", "cluster"], ["state"]),
+GEO_SPEC = {"State": (["state"], []), "Zone": (["zone"], []), "Cluster": (["zone", "cluster"], ["state"]),
             "Branch": (["zone", "cluster", "branch"], ["state"]), "Field officer": (["fo"], ["branch", "cluster", "zone", "state"])}
-GEO_COLS = {"State": ["State", "Zone"], "Zone": ["Zone"], "Cluster": ["Cluster", "Zone", "State"],
+GEO_COLS = {"State": ["State"], "Zone": ["Zone"], "Cluster": ["Cluster", "Zone", "State"],
             "Branch": ["Branch", "Cluster", "Zone", "State"], "Field officer": ["Field Officer ID", "Branch", "Cluster", "Zone", "State"]}
 
 
@@ -830,7 +830,7 @@ def finalize(d, P, rd, roll, act_arr=None):
     amask = d["Active flag"].to_numpy() == 1
     need = ["pos", "bucket", "Bad loan flag", "FINAL RISK SCORE", "POS at risk", "Risk tier", "tarr", "dpd", "mob", "roll_final", "product",
             "scheme", "zone", "state", "cluster", "branch", "fo", "Segment", "Priority index",
-            "lastpaid", "emi", "crank", "wrank", "Roll-forward probability"] + [k for k, _, _ in EW_FLAGS]
+            "lastpaid", "emi", "crank", "wrank", "Roll-forward probability", "Avg paid day", "Projected payment"] + [k for k, _, _ in EW_FLAGS]
     a = d.loc[amask, [c for c in need if c in d.columns]]
     tot_pos = a["pos"].sum()
     tier_names = [t[1] for t in sorted(P["tiers"], key=lambda t: t[0])]
@@ -938,6 +938,14 @@ def finalize(d, P, rd, roll, act_arr=None):
     T["This month x zone"] = mtable({"Zone": a["zone"].to_numpy()})
     T["This month x cluster"] = mtable({"Cluster": a["cluster"].to_numpy()}, ["zone", "state"])
     T["This month x zone x product"] = mtable({"Zone": a["zone"].to_numpy(), "Product": a["product"].to_numpy()}).sort_values(["Zone", "Product"])
+
+    # payment projection by day (Paid vs Expected) - charted in the app and the This_Month sheet
+    pm_ = a["Avg paid day"].notna()
+    pj = pd.DataFrame({"Day": a.loc[pm_, "Avg paid day"].round().astype(int),
+                       "Paid": (a.loc[pm_, "Projected payment"] == "Paid").astype(int)})
+    pj = pj.groupby("Day").agg(Paid=("Paid", "sum"), Accounts=("Paid", "size")).reset_index()
+    pj["Expected"] = pj["Accounts"] - pj["Paid"]
+    T["Payment projection"] = pj[["Day", "Paid", "Expected"]]
 
     # score validation: deciles, lift, Gini / KS
     n_a = max(1, len(a))

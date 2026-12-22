@@ -437,10 +437,7 @@ with tabs[0]:
     pc1, pc2 = st.columns([3, 2])
     with pc1:
         st.caption("Active accounts by expected payment day this month")
-        dy = pp.loc[pp["Avg paid day"].notna()].assign(Day=lambda x: x["Avg paid day"].round().astype(int))
-        g = dy.groupby("Day").agg(Accounts=("acct", "size"), Paid=("Projected payment", lambda s: int((s == "Paid").sum())))
-        g["Expected"] = g["Accounts"] - g["Paid"]
-        st.bar_chart(g[["Paid", "Expected"]], height=240)
+        st.bar_chart(T["Payment projection"].set_index("Day")[["Paid", "Expected"]], height=240)
     with pc2:
         st.metric("Paid this month", f"{int(paid.sum()):,}", f"{paid.mean():.1%} of active" if len(pp) else "", delta_color="off")
         st.metric("Expected later", f"{int((~paid & pp['Avg paid day'].notna()).sum()):,}")
@@ -542,8 +539,8 @@ with tabs[2]:
     m3_ = m2_ & (D["branch"] == b_).to_numpy()
     pr = l4.selectbox("4. Product", sorted(D.loc[m3_, "product"].unique()))
     m4_ = m3_ & (D["product"] == pr).to_numpy()
-    p4 = D.loc[m4_, ["acct", "Priority index"]].nlargest(2000, "Priority index")
-    loan_id = l5.selectbox(f"5. Loan ID ({int(m4_.sum()):,} loans)", p4["acct"].tolist(), help="Sorted by priority - riskiest first (top 2,000 shown)")
+    p4 = D.loc[m4_, ["acct", "Priority index"]].sort_values("Priority index", ascending=False)
+    loan_id = l5.selectbox(f"5. Loan ID ({int(m4_.sum()):,} loans)", p4["acct"].tolist(), help="Sorted by priority - riskiest first")
     direct = st.text_input("…or type any AccountID (overrides the dropdowns)")
     row = None
     if direct.strip():
