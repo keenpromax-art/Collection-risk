@@ -1029,6 +1029,29 @@ def finalize(d, P, rd, roll, act_arr=None):
         pj_["Expected"] = pj_["Accounts"] - pj_["Paid"]
         T[f"Product {prod}"] = {"summary": t_, "bucket": t_b, "projection": pj_[["Day", "Paid", "Expected"]]}
 
+    # date-wise collections: paid dates (columns) x geography / product (rows)
+    lp_a = a["lastpaid"].reset_index(drop=True)
+    has_pay = paid_m & lp_a.notna()
+    pdate = lp_a[has_pay].dt.strftime("%d-%b-%Y").to_numpy(dtype=object)
+    dates = sorted(set(pdate))                                # paid dates inside the report month
+    cash = pd.DataFrame({"pos": a["pos"].to_numpy()[has_pay], "emi": a["emi"].to_numpy()[has_pay],
+                         "date": pdate, "zone": a["zone"].to_numpy(dtype=object)[has_pay],
+                         "cluster": a["cluster"].to_numpy(dtype=object)[has_pay],
+                         "product": a["product"].to_numpy(dtype=object)[has_pay]})
+    for name, keys in [("Datewise x zone", ["zone"]), ("Datewise x cluster", ["cluster", "zone"]),
+                       ("Datewise x product", ["product"]), ("Datewise x zone x product", ["zone", "product"])]:
+        agg = cash.groupby(keys + ["date"]).agg(Accounts=("pos", "size"), POS=("pos", "sum"), EMI=("emi", "sum")).reset_index()
+        piv = agg.pivot(index=keys, columns="date", values="Accounts").reindex(columns=dates, fill_value=0).fillna(0).astype(int)
+        ppiv = agg.pivot(index=keys, columns="date", values="POS").reindex(columns=dates, fill_value=0).fillna(0)
+        order = piv.sum(axis=1).sort_values(ascending=False).index
+        piv, ppiv = piv.loc[order], ppiv.loc[order]
+        piv["Total"], ppiv["Total"] = piv.sum(axis=1), ppiv.sum(axis=1)
+        t = piv.reset_index().rename(columns={c: c.title() for c in keys})
+        t.insert(0, "Datewise collected accounts", "")
+        pt = ppiv.reset_index().rename(columns={c: c.title() for c in keys})
+        pt.insert(0, "Datewise collected POS (₹)", "")
+        T[name] = {"accounts": t, "pos": pt}
+
     # score validation: deciles, lift, Gini / KS
     n_a = max(1, len(a))
     srt = np.argsort(-a["FINAL RISK SCORE"].to_numpy(), kind="stable")

@@ -131,7 +131,7 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
 
     # ------------------------------------------------------------------ sheets (tab order)
     geo = [nm for nm in ["State", "Zone", "Cluster", "Branch", "Field officer"] if nm in T]
-    order = ["Assumptions", "Summary", "This_Month", "Roll_Rates", "Scenario_Analysis", "Product_SG", "Product_GEL"]
+    order = ["Assumptions", "Summary", "This_Month", "Datewise", "Roll_Rates", "Scenario_Analysis", "Product_SG", "Product_GEL"]
     if live:
         order += ["Customer_Lookup"]
     order += [f"By_{nm.replace(' ', '_')}" for nm in geo]
@@ -792,6 +792,27 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
             r = ftable(ws, r, 1, ttl_, df_, {},
                        {"Accounts": "int", "Overdue": "int", "% of unpaid": "pct"})
     r = ftable(ws, r, 1, "21. Top unpaid accounts", T["Unpaid top accounts"], {}, {"dpd": "int", "pos": "inr", "tarr": "inr", "Priority index": "inr"})
+
+    # ======================================================================= DATEWISE COLLECTIONS
+    ws = S["Datewise"]; ws.set_column(0, 3, 22); ws.set_column(4, 40, 12); ws.hide_gridlines(2)
+    ws.write(0, 1, "DATE-WISE COLLECTIONS - ACCOUNTS AND POS" + ttl_suffix, title)
+    r = 3
+    for nm, ttl_ in [("Datewise x zone", "1. By zone - accounts"), ("Datewise x product", "2. By product - accounts"),
+                     ("Datewise x cluster", "3. By cluster - accounts"), ("Datewise x zone x product", "4. By zone and product - accounts"),
+                     ("Datewise x zone", "5. By zone - POS (₹)"), ("Datewise x product", "6. By product - POS (₹)"),
+                     ("Datewise x cluster", "7. By cluster - POS (₹)"), ("Datewise x zone x product", "8. By zone and product - POS (₹)")]:
+        which = "pos" if ttl_.endswith("POS (₹)") else "accounts"
+        df_ = T[nm][which]
+        ws.write(r, 1, ttl_, sub)
+        for j, col in enumerate(df_.columns[1:]):
+            ws.write(r + 1, 1 + j, str(col), hdr)
+        for i, row in enumerate(df_.itertuples(index=False)):
+            for j, v in enumerate(row[1:]):
+                if isinstance(v, str):
+                    if v: ws.write_string(r + 2 + i, 1 + j, v, cell["txt"])
+                elif v is not None:
+                    ws.write_number(r + 2 + i, 1 + j, float(v), cell["inr"] if which == "pos" else cell["int"])
+        r += 2 + len(df_) + 2
 
     # ======================================================================= PRODUCT SHEETS (SG / GEL)
     for prod in ("SG", "GEL"):

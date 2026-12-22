@@ -425,6 +425,14 @@ with tabs[0]:
                     show(T[f"Product {prod}"]["bucket"])
                     st.caption("Expected payment day this month")
                     st.bar_chart(T[f"Product {prod}"]["projection"].set_index("Day"))
+    with st.expander("📅 Date-wise collections", expanded=True):
+        dm = st.radio("Measure", ["Accounts", "POS (₹)"], horizontal=True, key="dw_measure")
+        wch = "accounts" if dm == "Accounts" else "pos"
+        for k, lab in [("Datewise x zone", "By zone"), ("Datewise x product", "By product (SG / GEL)"),
+                       ("Datewise x cluster", "By cluster"), ("Datewise x zone x product", "By zone and product")]:
+            if k in T:
+                st.markdown(f"**{lab}**")
+                show(T[k][wch])
     with st.expander("📉 Unpaid account analysis", expanded=True):
         st.caption("How much is paid, not paid and resolved this month - overall, by product and by bucket")
         show(T["Unpaid analysis"])
