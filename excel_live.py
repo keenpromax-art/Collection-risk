@@ -23,7 +23,7 @@ EPOCH = pd.Timestamp("1899-12-30")
 BK = '{"Current","1-30","31-60"}'
 TOP_TIER = "INDEX(TierName,ROWS(TierName))"
 RS_LOCAL = "This workbook's accounts"
-RS_NAT = "National (frozen at generation)"
+RS_NAT = "National (portfolio-wide)"
 LIVE_MAX_ROWS = 100_000          # accounts per live workbook (build time ~3 min, file ~70 MB)
 N_SCEN = 8                       # scenario rows in the Assumptions table (extra rows are spare)
 
@@ -71,7 +71,7 @@ def _cv(v):
     return "" if _null(v) else (v if isinstance(v, str) else float(v))
 
 
-def build_live_excel(res, mode="live", roll_source=None) -> bytes:
+def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
     live = mode == "live"
     d = res["df"].reset_index(drop=True) if live else None
     P, rd, T, K, Q, R = res["params"], res["report_date"], res["tables"], res["kpis"], res["queues"], res["roll"]
@@ -149,18 +149,23 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
         wb.define_name(name, _abs(r1, c1, r2, c2, "Assumptions"))
 
     r = 0
-    ws.write(r, 1, ("ASSUMPTIONS  -  change the yellow cells; the whole workbook recalculates" if live else "ASSUMPTIONS USED FOR THIS RUN (reference - this is a static summary workbook)") + ttl_suffix, title); r += 1
-    if live:
-        txt1 = ("Blue-on-yellow cells are inputs. Every figure in Model, Summary, Roll_Rates, Scenario_Analysis, Customer_Lookup, By_*, Queue_* and the live Data_Quality "
-                "checks is a formula linked to these cells. Grey cells are calculated here. Keep the MOB curve and tier cut-offs in ascending order and type scheme codes as text.")
-        txt2 = ("Fixed data-prep columns (not driven by assumptions): scope classification, EMIs in arrears, arrears % POS, POS % loan, last-payment lateness. "
-                "By_* tables keep the row order they were generated in - use the filter arrows to re-sort after changing assumptions.")
-    else:
-        txt1 = ("This national summary is a SNAPSHOT of the assumptions below (values, not formulas) so that 1,000,000+ accounts can be reported. To change assumptions: "
-                "change them in the app and regenerate, or open a regional LIVE workbook (one per State) where every figure is a formula linked to this sheet.")
-        txt2 = "The tables in this workbook are computed on the full portfolio, using the assumptions listed here."
-    ws.merge_range(r, 1, r, 5, txt1, wrapnote); ws.set_row(r, 42); r += 1
-    ws.merge_range(r, 1, r, 5, txt2, wrapnote); ws.set_row(r, 30); r += 2
+    atxt = (("ASSUMPTIONS  -  change the yellow cells; the whole workbook recalculates" if live else
+             "ASSUMPTIONS USED FOR THIS RUN (reference - this is a static summary workbook)") if guide else "ASSUMPTIONS")
+    ws.write(r, 1, atxt + ttl_suffix, title); r += 1
+    if guide:
+        if live:
+            txt1 = ("Blue-on-yellow cells are inputs. Every figure in Model, Summary, Roll_Rates, Scenario_Analysis, Customer_Lookup, By_*, Queue_* and the live Data_Quality "
+                    "checks is a formula linked to these cells. Grey cells are calculated here. Keep the MOB curve and tier cut-offs in ascending order and type scheme codes as text.")
+            txt2 = ("Fixed data-prep columns (not driven by assumptions): scope classification, EMIs in arrears, arrears % POS, POS % loan, last-payment lateness. "
+                    "By_* tables keep the row order they were generated in - use the filter arrows to re-sort after changing assumptions.")
+        else:
+            txt1 = ("This national summary is a SNAPSHOT of the assumptions below (values, not formulas) so that 1,000,000+ accounts can be reported. To change assumptions: "
+                    "change them in the app and regenerate, or open a regional LIVE workbook (one per State) where every figure is a formula linked to this sheet.")
+            txt2 = "The tables in this workbook are computed on the full portfolio, using the assumptions listed here."
+        ws.merge_range(r, 1, r, 5, txt1, wrapnote); ws.set_row(r, 42); r += 1
+        ws.merge_range(r, 1, r, 5, txt2, wrapnote); ws.set_row(r, 30)
+    r += 2
+    gn = (lambda r_, c_, t: ws.write(r_, c_, t, note)) if guide else (lambda r_, c_, t: None)
 
     def section(t):
         nonlocal r
@@ -175,20 +180,22 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
     # ---- 1. general
     section("1. General & scenario")
     ws.write(r, 1, "Report date (data as-of)", lab); ws.write_datetime(r, 2, pd.Timestamp(rd).to_pydatetime(), inp["date"])
-    ws.write(r, 3, "Drives 'days since last paid' and 'days to next due'", note); dn("ReportDate", r, 2); r += 1
-    ws.write(r, 1, "Scenario", lab); ws.write(r, 2, P["scenario"], inp["txt"]); ws.write(r, 3, "Pick from the scenario table below", note)
+    gn(r, 3, "Drives 'days since last paid' and 'days to next due'"); dn("ReportDate", r, 2); r += 1
+    ws.write(r, 1, "Scenario", lab); ws.write(r, 2, P["scenario"], inp["txt"]); gn(r, 3, "Pick from the scenario table below")
     dn("Scenario", r, 2); scen_cell = r; r += 1
     ws.write(r, 1, "Scenario stress factor (calculated)", lab)
-    fw(ws, r, 2, "=VLOOKUP(Scenario,ScenTbl,2,FALSE)", calc["d2"], float(R["stress"])); ws.write(r, 3, "Multiplies roll rates; <1 = improvement", note)
+    fw(ws, r, 2, "=VLOOKUP(Scenario,ScenTbl,2,FALSE)", calc["d2"], float(R["stress"])); gn(r, 3, "Multiplies roll rates; <1 = improvement")
     dn("ScenFactor", r, 2); r += 1
     ws.write(r, 1, "Roll-rate basis", lab); ws.write(r, 2, P["flow_basis"], inp["txt"])
-    ws.write(r, 3, "'Observed' = Was->Current as in file; 'Projected' = uses PROJECTED_BUCKET", note); dn("FlowBasis", r, 2); basis_cell = r; r += 1
+    gn(r, 3, "'Observed' = Was->Current as in file; 'Projected' = uses PROJECTED_BUCKET"); dn("FlowBasis", r, 2); basis_cell = r; r += 1
     ws.write(r, 1, "Roll-rate source (counts & average score per bucket)", lab); ws.write(r, 2, roll_source, inp["txt"])
-    ws.write(r, 3, "National = use the portfolio-wide figures in section 6c (regional workbooks); This workbook = recompute from its own accounts", note)
+    gn(r, 3, "National = use the portfolio-wide figures in section 6c (regional workbooks); This workbook = recompute from its own accounts")
     dn("RollSource", r, 2); rs_cell = r; r += 1
-    ws.write(r, 1, "Priority-queue ranking basis", lab); ws.write(r, 2, P["queue_basis"], inp["txt"]); ws.write(r, 3, "Score x POS   or   POS at Risk", note)
+    ws.write(r, 1, "Priority-queue ranking basis", lab); ws.write(r, 2, P["queue_basis"], inp["txt"]); gn(r, 3, "Score x POS   or   POS at Risk")
     dn("QueueBasis", r, 2); qb_cell = r; r += 1
-    ws.write(r, 1, "Queue sheets list every account of each segment, ranked at generation", lab); r += 2
+    if guide:
+        ws.write(r, 1, "Queue sheets list every account of each segment", lab)
+    r += 2
     ws.data_validation(basis_cell, 2, basis_cell, 2, {"validate": "list", "source": ["Observed (Was -> Current)", "Projected month-end (assumes no further payment)"]})
     ws.data_validation(rs_cell, 2, rs_cell, 2, {"validate": "list", "source": [RS_LOCAL, RS_NAT]})
     ws.data_validation(qb_cell, 2, qb_cell, 2, {"validate": "list", "source": ["Score x POS", "POS at Risk"]})
@@ -305,7 +312,7 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
         r += 1
     dn("ScenTbl", t0, 1, r - 1, 2); dn("ScenNames", t0, 1, r - 1, 1); dn("ScenFactors", t0, 2, r - 1, 2)
     ws.data_validation(scen_cell, 2, scen_cell, 2, {"validate": "list", "source": f"=$B${t0 + 1}:$B${r}"}); r += 1
-    section("6c. National reference (frozen at generation) - used when Roll-rate source = National")
+    section("6c. National reference - used when Roll-rate source = National")
     header("Roll counts (Was -> Is)", "Is Current", "Is 1-30", "Is 31-60")
     t0 = r
     for i in range(2):
@@ -492,7 +499,7 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
 
     # ======================================================================= ROLL RATES
     ws = S["Roll_Rates"]; ws.set_column(0, 0, 2); ws.set_column(1, 1, 28); ws.set_column(2, 6, 22); ws.hide_gridlines(2)
-    ws.write(0, 1, "ROLL RATES & SCENARIO STRESS" + ("  (live)" if live else "  (national)") + ttl_suffix, title)
+    ws.write(0, 1, "ROLL RATES & SCENARIO STRESS" + ttl_suffix, title)
     fw(ws, 1, 1, '="Scenario: "&Scenario&" (factor "&TEXT(ScenFactor,"0.00")&")  |  Flow basis: "&FlowBasis&"  |  Source: "&RollSource', note,
        f"Scenario: {R['scenario']} (factor {R['stress']:.2f})  |  Flow basis: {R['basis']}  |  Source: {roll_source}")
     cols3 = ["Is Current", "Is 1-30", "Is 31-60"]; rows2 = ["Was Current", "Was 1-30"]
@@ -544,7 +551,8 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
         fw(ws, 26 + i, 2, f'=SUMIFS(m_Pos,m_Active,1,m_WasRank,{i},m_CurRank,">{i}")', cell["inr"], float(pf["POS that flowed (₹)"]))
         fw(ws, 26 + i, 3, f"=SUMIFS(m_WasPos,m_Active,1,m_WasRank,{i})", cell["inr"], float(pf["Total Was POS (₹)"]))
         fw(ws, 26 + i, 4, f"=IFERROR(C{27 + i}/D{27 + i},0)", cell["pct"], float(pf["POS flow rate"]))
-    ws.write(29, 1, "31-60 -> 61+ cannot be observed in this data range, so it is the assumption 'Flow61' on the Assumptions sheet.", note)
+    if guide:
+        ws.write(29, 1, "31-60 -> 61+ cannot be observed in this data range, so it is the assumption 'Flow61' on the Assumptions sheet.", note)
 
     # ======================================================================= table helper
     def ftable(ws, r, c0, ttl, df, fdict, fmts=None):
@@ -591,7 +599,7 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
 
     # ======================================================================= SUMMARY
     ws = S["Summary"]; ws.set_column(0, 0, 2); ws.set_column(1, 1, 44); ws.set_column(2, 14, 15)
-    ws.write(0, 1, "COLLECTION RISK MODEL - SUMMARY" + ("  (live)" if live else "  (national)") + ttl_suffix, title)
+    ws.write(0, 1, "COLLECTION RISK MODEL - SUMMARY" + ttl_suffix, title)
     fw(ws, 1, 1, '="As of "&TEXT(ReportDate,"dd-mmm-yyyy")&".  Scope: Was Current/1-30 -> Current/1-30/31-60.  Bad loan = 31-60.  Scenario: "&Scenario&"  |  Flow basis: "&FlowBasis', note,
        f"As of {rd.date():%d-%b-%Y}.  Scope: Was Current/1-30 -> Current/1-30/31-60.  Bad loan = 31-60.  Scenario: {P['scenario']}  |  Flow basis: {P['flow_basis']}")
     ws.write(3, 1, "Key figures", sub)
@@ -670,11 +678,12 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
 
     # ======================================================================= THIS MONTH
     ws = S["This_Month"]; ws.set_column(0, 0, 2); ws.set_column(1, 1, 40); ws.set_column(2, 9, 15); ws.hide_gridlines(2)
-    ws.write(0, 1, "THIS MONTH - COLLECTIONS & RESOLUTION" + ("  (live)" if live else "  (national)") + ttl_suffix, title)
-    ws.merge_range(1, 1, 1, 8, "Collected = accounts whose Last Paid Date falls in the report month (the extract has no payment amount, so the EMI, arrears and POS of those accounts are shown). "
-                   "Resolved = the current bucket is better than the was bucket this month (rolled back). Closed = accounts closed this month, all segments." if live else
-                   "Collected = accounts whose Last Paid Date falls in the report month; resolved = rolled back this month. Values for the whole portfolio.", wrapnote)
-    ws.set_row(1, 30)
+    ws.write(0, 1, "THIS MONTH - COLLECTIONS & RESOLUTION" + ttl_suffix, title)
+    if guide:
+        ws.merge_range(1, 1, 1, 8, "Collected = accounts whose Last Paid Date falls in the report month (the extract has no payment amount, so the EMI, arrears and POS of those accounts are shown). "
+                       "Resolved = the current bucket is better than the was bucket this month (rolled back). Closed = accounts closed this month, all segments." if live else
+                       "Collected = accounts whose Last Paid Date falls in the report month; resolved = rolled back this month. Values for the whole portfolio.", wrapnote)
+        ws.set_row(1, 30)
     MC = lambda extra="": ("(m_Active=1)*ISNUMBER(m_LastPaid)*(m_LastPaid>=DATE(YEAR(ReportDate),MONTH(ReportDate),1))"
                            f"*(m_LastPaid<DATE(YEAR(ReportDate),MONTH(ReportDate)+1,1)){extra}")
 
@@ -692,7 +701,7 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
             "Arrears (₹)": lambda xr, rv, l: f"=SUMPRODUCT({m_crit(rv)}*m_TArr)"}
     r = ftable(ws, 3, 1, "1. Collections & resolution (active loans)", T["This month"].iloc[:3], fmon, {"Accounts": "int", "% of active": "pct"})
     cr = T["This month"].iloc[3]
-    ws.write(r, 1, "Closed this month (all accounts) - values at generation", lab)
+    ws.write(r, 1, "Closed this month (all accounts)", lab)
     ws.write_number(r, 2, float(cr["Accounts"]), cell["int"])
     ws.write_number(r, 4, float(cr["POS (₹)"]), cell["inr"])
     ws.write_number(r, 5, float(cr["EMI (₹)"]), cell["inr"])
@@ -722,15 +731,15 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
                month_fdict(lambda xr, rv: f"*(m_Cluster=$B{xr})"), mf)
     r = ftable(ws, r, 1, "5b. By zone and product", T["This month x zone x product"],
                month_fdict(lambda xr, rv: f"*(m_Zone=$B{xr})*(m_Product=$C{xr})"), mf)
-    r = ftable(ws, r, 1, "6. Score validation - deciles and lift (values at generation)", T["Score deciles"], {})
+    r = ftable(ws, r, 1, "6. Score validation - deciles and lift", T["Score deciles"], {})
     r = ftable(ws, r, 1, "7. Calibration - average predicted probability vs observed roll", T["Calibration"], {})
     fel = {"POS at risk (₹)": lambda xr, rv, l: f"=SUMIFS(m_PosAtRisk,m_Bucket,$B{xr})",
            "LGD": lambda xr, rv, l: "=LGD", "Expected loss (₹)": lambda xr, rv, l: f"=D{xr}*E{xr}"}
     r = ftable(ws, r, 1, "8. Expected loss by bucket", T["Expected loss"], fel, {"Accounts": "int", "LGD": "pct", "POS at risk (₹)": "inr", "Expected loss (₹)": "inr"})
-    r = ftable(ws, r, 1, "9. POS concentration (values at generation)", T["Concentration"], {}, {"Units": "int", "Top-10 POS share": "pct", "HHI": "dec"})
+    r = ftable(ws, r, 1, "9. POS concentration", T["Concentration"], {}, {"Units": "int", "Top-10 POS share": "pct", "HHI": "dec"})
     r = ftable(ws, r, 1, "10. Risk drivers - POS-weighted share of the base score", T["Risk drivers"], {}, {"Weight": "pct", "Share of score": "pct"})
     if "Vintage" in T:
-        r = ftable(ws, r, 1, "11. Vintage - bad rate by disbursal cohort and MOB band (values at generation)", T["Vintage"], {}, {"Bad rate": "pct"})
+        r = ftable(ws, r, 1, "11. Vintage - bad rate by disbursal cohort and MOB band", T["Vintage"], {}, {"Bad rate": "pct"})
 
     # ======================================================================= GEOGRAPHY (location in separate columns)
     gparts = {"State": [("State", "State")], "Zone": [("Zone", "Zone")], "Cluster": [("Cluster", "Cluster"), ("Zone", "Zone")],
@@ -738,17 +747,18 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
     for nm in geo:
         ws = S[f"By_{nm.replace(' ', '_')}"]; df = T[nm]; nl = len(M.GEO_COLS[nm])
         ws.set_column(0, nl - 1, 22); ws.set_column(nl, nl + 12, 14)
-        ftable(ws, 0, 0, f"Risk by {nm.lower()}" + (" (live - use the filter arrows to re-sort)" if live else "") + ttl_suffix, df, grp_f(gparts[nm]), INTS)
+        ftable(ws, 0, 0, f"Risk by {nm.lower()}" + ttl_suffix, df, grp_f(gparts[nm]), INTS)
         ws.freeze_panes(2, nl); ws.autofilter(1, 0, 1 + len(df), len(df.columns) - 1)
 
     # ======================================================================= SCENARIO ANALYSIS
     ws = S["Scenario_Analysis"]; ws.set_column(0, 0, 2); ws.set_column(1, 1, 26); ws.set_column(2, 15, 17); ws.hide_gridlines(2)
     sc_df, sens_df = SA["scenarios"], SA["sensitivity"]; base = SA["base"]
-    ws.write(0, 1, "SCENARIO ANALYSIS" + ("  (live)" if live else "  (national)") + ttl_suffix, title)
-    ws.merge_range(1, 1, 1, 13, "How much POS is expected to roll to a worse bucket next month under each scenario. A scenario only changes the roll (flow) rates; each account's "
-                   "risk multiplier is unchanged. Edit scenario names/factors and the sensitivity grid on the Assumptions sheet." if live else
-                   "How much POS is expected to roll to a worse bucket next month under each scenario (portfolio-wide). Scenario names/factors are listed on the Assumptions sheet.", wrapnote)
-    ws.set_row(1, 30)
+    ws.write(0, 1, "SCENARIO ANALYSIS" + ttl_suffix, title)
+    if guide:
+        ws.merge_range(1, 1, 1, 13, "How much POS is expected to roll to a worse bucket next month under each scenario. A scenario only changes the roll (flow) rates; each account's "
+                       "risk multiplier is unchanged. Edit scenario names/factors and the sensitivity grid on the Assumptions sheet." if live else
+                       "How much POS is expected to roll to a worse bucket next month under each scenario (portfolio-wide). Scenario names/factors are listed on the Assumptions sheet.", wrapnote)
+        ws.set_row(1, 30)
     fm_sc = ["txt", "d2", "p2", "p2", "p2", "inr", "inr", "inr", "inr", "pct", "inr", "pct", "int"]
     if live:
         cap = lambda f: f"(({f}*m_Mult+Pcap-ABS({f}*m_Mult-Pcap))/2)"
@@ -847,8 +857,9 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
                 return _serial(v)
             return _cv(_py(v))
         put(0, 1, "s", "CUSTOMER LOOKUP" + ttl_suffix, title)
-        put(1, 1, "s", "Pick or type an AccountID in the yellow cell - everything below is looked up live from the Model sheet and recalculates with the assumptions."
-                       + (" Only accounts in this regional workbook can be found." if region else ""), note)
+        if guide:
+            put(1, 1, "s", "Pick or type an AccountID in the yellow cell - everything below is looked up live from the Model sheet and recalculates with the assumptions."
+                           + (" Only accounts in this regional workbook can be found." if region else ""), note)
         put(2, 1, "s", "AccountID", labb); put(2, 2, "i", str(d["acct"].iloc[li]), inp["txt"])
         put(2, 4, "f", '=IF(LookupRow="","AccountID not found in this workbook","Found (Model row "&LookupRow&")")', note, f"Found (Model row {li + 1})")
         put(3, 1, "s", "Model row (helper)", lab); put(3, 2, "f", '=IFERROR(MATCH(LookupID,m_Acct,0),"")', cell["int"], li + 1)

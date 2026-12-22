@@ -307,13 +307,15 @@ st.caption(f"Source: {st.session_state['source']}  |  generated {st.session_stat
 N = len(D)
 with st.expander("📥 Excel models & downloads", expanded=True):
     st.markdown(CARD_CSS, unsafe_allow_html=True)
+    guide = st.checkbox("Include guide notes", value=False, key="xl_guide",
+                        help="Adds explanatory notes to the Excel workbooks (Assumptions sheet and next to the tables). Off = plain model.")
     xa, xb = st.columns(2)
     with xa, st.container(border=True):
         if N <= LIVE_MAX:
             st.markdown('<div class="cr-title">Live Excel model</div>', unsafe_allow_html=True)
             if st.button("Build live Excel model", key="b_live"):
                 with st.spinner("Building live Excel model ..."):
-                    files["live"] = (excel_live.build_live_excel(res, "live"), f"Collection_Risk_Live_{rdate}.xlsx")
+                    files["live"] = (excel_live.build_live_excel(res, "live", guide=guide), f"Collection_Risk_Live_{rdate}.xlsx")
         else:
             st.markdown('<div class="cr-title">Live Excel models by region</div>', unsafe_allow_html=True)
             level = st.radio("Split by", ["State", "Zone"], horizontal=True, key="rg_level")
@@ -329,7 +331,7 @@ with st.expander("📥 Excel models & downloads", expanded=True):
             if b1.button("Build this region", key="b_region"):
                 with st.spinner(f"Building live workbook for {plan['labels'][pick]} ..."):
                     sub = model.subset_result(res, plan["cid"] == pick, plan["labels"][pick])
-                    files["region"] = (excel_live.build_live_excel(sub, "live"), f"Collection_Risk_Live_{plan['labels'][pick].replace(' ', '_')}_{rdate}.xlsx")
+                    files["region"] = (excel_live.build_live_excel(sub, "live", guide=guide), f"Collection_Risk_Live_{plan['labels'][pick].replace(' ', '_')}_{rdate}.xlsx")
             if b2.button(f"Build all {len(plan['labels'])} regions (ZIP)", key="b_all", help="Slow, and needs a few GB of free disk - best run locally."):
                 bar = st.progress(0.0, text="Starting ...")
                 tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip"); tmp.close()
@@ -337,7 +339,7 @@ with st.expander("📥 Excel models & downloads", expanded=True):
                     for n_, i in enumerate(order):
                         lab_ = plan["labels"][i]; bar.progress(n_ / len(order), text=f"Building {lab_} ({n_ + 1}/{len(order)}) ...")
                         sub = model.subset_result(res, plan["cid"] == i, lab_)
-                        zf.writestr(f"Collection_Risk_Live_{lab_.replace(' ', '_')}_{rdate}.xlsx", excel_live.build_live_excel(sub, "live"))
+                        zf.writestr(f"Collection_Risk_Live_{lab_.replace(' ', '_')}_{rdate}.xlsx", excel_live.build_live_excel(sub, "live", guide=guide))
                         del sub
                 bar.progress(1.0, text="Done")
                 files["allregions"] = (tmp.name, f"Collection_Risk_Live_ALL_REGIONS_{rdate}.zip")
@@ -345,7 +347,7 @@ with st.expander("📥 Excel models & downloads", expanded=True):
         st.markdown('<div class="cr-title">National summary workbook</div>', unsafe_allow_html=True)
         if st.button("Build national summary workbook", key="b_sum"):
             with st.spinner("Building summary workbook ..."):
-                files["summary"] = (excel_live.build_live_excel(res, "summary"), f"Collection_Risk_National_Summary_{rdate}.xlsx")
+                files["summary"] = (excel_live.build_live_excel(res, "summary", guide=guide), f"Collection_Risk_National_Summary_{rdate}.xlsx")
     with xb, st.container(border=True):
         st.markdown('<div class="cr-title">Customer-wise CSV</div>', unsafe_allow_html=True)
         if st.button("Build customer-wise CSV", key="b_csv"):
