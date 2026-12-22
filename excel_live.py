@@ -926,8 +926,10 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
         for lab_, r_, name, crit in levels:
             put(r_, 9, "s", lab_, lab); put(r_, 10, "i", "", inp["txt"])
         put(7, 9, "s", "Lookup ID", lab); put(7, 10, "f", '=IF(K7<>"",K7,C3)', cell["txt"], "")
+        zones = sorted(str(z) for z in d["zone"].dropna().unique())
         for j, (lab_, r_, name, crit) in enumerate(levels):
-            ws.data_validation(r_, 10, r_, 10, {"validate": "list", "source": f"=${CN(18 + j)}$61:${CN(18 + j)}$110",
+            src = f"=$M$61:$M${60 + max(1, len(zones))}" if j == 0 else f"=${CN(18 + j)}$61:${CN(18 + j)}$110"
+            ws.data_validation(r_, 10, r_, 10, {"validate": "list", "source": src,
                                                 "error_type": "information", "error_title": "Pick from the list",
                                                 "error_message": "Choose one of the values shown, or type it exactly."})
         put(3, 1, "s", "Model row (helper)", lab); put(3, 2, "f", '=IFERROR(MATCH(LookupID,m_Acct,0),"")', cell["int"], li + 1)
@@ -981,12 +983,17 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
                 ws.write_string(r_, c_, a[0], a[1])
             else:
                 ws.write_formula(r_, c_, a[0], a[1], a[2])
-        # cascade helper lists - written after the cells above and row by row, because constant_memory needs rows in order
-        for j, (lab_, r_, name, crit) in enumerate(levels):
-            ws.write_dynamic_array_formula(60, 12 + j, 60, 12 + j, f"=_xlfn.UNIQUE(_xlfn._xlws.FILTER({name},{crit}))", None)
-        for k in range(50):                            # mirror the spills into plain ranges for data validation
-            for j in range(len(levels)):
-                ws.write_formula(60 + k, 18 + j, f'=IFERROR(INDEX(${CN(12 + j)}$61#,ROW()-60),"")', None)
+        # classic cascade helpers (AGGREGATE, no dynamic arrays): one distinct parent criterion at a time
+        crits = ['(m_Zone=$K$3)', '(m_Zone=$K$3)*(m_Cluster=$K$4)',
+                 '(m_Zone=$K$3)*(m_Cluster=$K$4)*(m_Branch=$K$5)',
+                 '(m_Zone=$K$3)*(m_Cluster=$K$4)*(m_Branch=$K$5)*(m_Product=$K$6)']
+        for k in range(50):
+            ws.write_string(60 + k, 12, zones[k] if k < len(zones) else "")
+            for j in range(1, len(levels)):
+                name = levels[j][2]
+                row_idx = f"ROW({name})-ROW(INDEX({name},1))+1"
+                f = f'=IFERROR(INDEX({name},AGGREGATE(15,6,({row_idx})/({crits[j - 1]}),ROW()-60)),"")'
+                ws.write_formula(60 + k, 18 + j, f, None)
         wb.define_name("LookupID", "=Customer_Lookup!$K$8"); wb.define_name("LookupRow", "=Customer_Lookup!$C$4")
         ws.data_validation(2, 2, 2, 2, {"validate": "list", "source": "=m_Acct", "error_type": "information", "error_title": "Not in list",
                                         "error_message": "AccountID not found in the list - the lookup will say so."})
