@@ -830,7 +830,7 @@ def finalize(d, P, rd, roll, act_arr=None):
     amask = d["Active flag"].to_numpy() == 1
     need = ["pos", "bucket", "Bad loan flag", "FINAL RISK SCORE", "POS at risk", "Risk tier", "tarr", "dpd", "mob", "roll_final", "product",
             "scheme", "zone", "state", "cluster", "branch", "fo", "Segment", "Priority index",
-            "lastpaid", "emi", "crank", "wrank", "Roll-forward probability", "Avg paid day", "Projected payment"] + [k for k, _, _ in EW_FLAGS]
+            "lastpaid", "emi", "crank", "wrank", "Roll-forward probability", "Avg paid day", "Projected payment", "Payment state"] + [k for k, _, _ in EW_FLAGS]
     a = d.loc[amask, [c for c in need if c in d.columns]]
     tot_pos = a["pos"].sum()
     tier_names = [t[1] for t in sorted(P["tiers"], key=lambda t: t[0])]
@@ -959,6 +959,39 @@ def finalize(d, P, rd, roll, act_arr=None):
                        **{c: tot[c].to_numpy() for c in ["POS (₹)", "Arrears (₹)", "POS at risk (₹)"]}})
     un["Expected loss (₹)"] = un["POS at risk (₹)"] * P["lgd"]
     T["Unpaid"] = un
+
+    # detailed unpaid analysis across the dimensions collections teams act on
+    u = a.loc[~paid_m]
+    dpd = u["dpd"].to_numpy(dtype=float)
+    dpd_band = pd.cut(dpd, [-1, 0, 7, 15, 30, 60, 10000], labels=["0 (due today)", "1-7", "8-15", "16-30", "31-60", "61+"])
+    pay_proj = u["Projected payment"].to_numpy(dtype=object)
+    proj_day = np.where(pay_proj == "Paid", "", pay_proj)
+    day_m = rd.month
+    overdue_day = pd.Series([bool(s) and s != "Paid" and int(s[:2]) < rd.day for s in proj_day], index=u.index)
+    dims = {
+        "Unpaid x product": (u["product"].to_numpy(dtype=object), "Product"),
+        "Unpaid x zone": (u["zone"].to_numpy(dtype=object), "Zone"),
+        "Unpaid x cluster": (u["cluster"].to_numpy(dtype=object), "Cluster"),
+        "Unpaid x MOB band": (pd.cut(u["mob"], [-1, 3, 6, 12, 24, 36, 1000], labels=["1-3", "4-6", "7-12", "13-24", "25-36", "37+"]), "MOB band"),
+        "Unpaid x DPD band": (dpd_band, "DPD band"),
+        "Unpaid x payment state": (u["Payment state"].to_numpy(dtype=object) if "Payment state" in u else "", "Payment state"),
+        "Unpaid x projected day": (proj_day, "Projected day"),
+    }
+    for name, (keys, label) in dims.items():
+        if not np.asarray(keys, dtype=object).size:
+            continue
+        f = pd.DataFrame({label: np.asarray(keys, dtype=object), "pos": u["pos"].to_numpy(), "tarr": u["tarr"].to_numpy(),
+                          "emi": u["emi"].to_numpy(), "par": u["POS at risk"].to_numpy(), "overdue": overdue_day.to_numpy()})
+        g = f.groupby(label, observed=True).agg(Accounts=("pos", "size"), Overdue=("overdue", "sum"), POS=("pos", "sum"),
+                                                EMI=("emi", "sum"), Arrears=("tarr", "sum"), Par=("par", "sum"))
+        t = g.reset_index()
+        t["% of unpaid"] = t["Accounts"] / max(1, len(u))
+        t["Expected loss (₹)"] = t["Par"] * P["lgd"]
+        t = t.rename(columns={"POS": "POS (₹)", "EMI": "EMI (₹)", "Arrears": "Arrears (₹)", "Par": "POS at risk (₹)"})
+        T[name] = t.sort_values("Accounts", ascending=False).reset_index(drop=True)
+    ucols = ["acct", "state", "zone", "cluster", "branch", "fo", "product", "scheme", "bucket", "dpd", "pos", "tarr",
+             "FINAL RISK SCORE", "Risk tier", "POS at risk", "Projected payment", "Collection action", "Priority index"]
+    T["Unpaid top accounts"] = d.loc[u.nlargest(200, "Priority index").index, [c for c in ucols if c in d.columns]].reset_index(drop=True)
 
     # score validation: deciles, lift, Gini / KS
     n_a = max(1, len(a))

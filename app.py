@@ -415,7 +415,14 @@ with tabs[0]:
     with zc2:
         st.markdown("**By cluster**"); show(T["This month x cluster"])
     st.markdown("**By zone and product (SG / GEL)**"); show(T["This month x zone x product"])
-    st.markdown("**Unpaid this month by risk tier**"); show(T["Unpaid"])
+    with st.expander("Unpaid account analysis", expanded=True):
+        show(T["Unpaid"])
+        udim = st.selectbox("Break unpaid down by",
+                            [k for k in ("Unpaid x product", "Unpaid x zone", "Unpaid x cluster", "Unpaid x MOB band",
+                                         "Unpaid x DPD band", "Unpaid x payment state", "Unpaid x projected day") if k in T])
+        show(T[udim])
+        st.markdown("**Top unpaid accounts** (highest priority)")
+        show(T["Unpaid top accounts"].drop(columns=["Priority index"]))
     with st.expander(f"Score validation - Gini {K['Gini']:.2f} · KS {K['KS']:.2f}"):
         st.caption("Decile 1 = highest scores. Lift = share of bad POS captured by the top deciles.")
         show(T["Score deciles"])

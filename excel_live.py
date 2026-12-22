@@ -769,6 +769,12 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
           "Expected loss (₹)": lambda xr, rv, l: f"={l['POS at risk (₹)']}{xr}*LGD"}
     r = ftable(ws, r, 1, "13. Unpaid this month by risk tier", T["Unpaid"], fu,
                {"Accounts": "int", "Current": "int", "1-30": "int", "31-60": "int"})
+    for k_, ttl_ in [("Unpaid x product", "14. Unpaid by product"), ("Unpaid x zone", "15. Unpaid by zone"),
+                     ("Unpaid x cluster", "16. Unpaid by cluster"), ("Unpaid x MOB band", "17. Unpaid by MOB band"),
+                     ("Unpaid x DPD band", "18. Unpaid by DPD band"), ("Unpaid x payment state", "19. Unpaid by payment state")]:
+        if k_ in T:
+            r = ftable(ws, r, 1, ttl_, T[k_], {}, {"Accounts": "int", "Overdue": "int", "% of unpaid": "pct"})
+    r = ftable(ws, r, 1, "20. Top unpaid accounts", T["Unpaid top accounts"], {}, {"dpd": "int", "pos": "inr", "tarr": "inr", "Priority index": "inr"})
 
     # ======================================================================= GEOGRAPHY (location in separate columns)
     gparts = {"State": [("State", "State")], "Zone": [("Zone", "Zone")], "Cluster": [("Cluster", "Cluster"), ("Zone", "Zone")],
