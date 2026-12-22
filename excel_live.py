@@ -993,7 +993,7 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
                 name = levels[j][2]
                 row_idx = f"ROW({name})-ROW(INDEX({name},1))+1"
                 f = f'=IFERROR(INDEX({name},AGGREGATE(15,6,({row_idx})/({crits[j - 1]}),ROW()-60)),"")'
-                ws.write_formula(60 + k, 18 + j, f, None)
+                ws.write_formula(60 + k, 18 + j, f, None, "")
         wb.define_name("LookupID", "=Customer_Lookup!$K$8"); wb.define_name("LookupRow", "=Customer_Lookup!$C$4")
         ws.data_validation(2, 2, 2, 2, {"validate": "list", "source": "=m_Acct", "error_type": "information", "error_title": "Not in list",
                                         "error_message": "AccountID not found in the list - the lookup will say so."})
