@@ -1020,7 +1020,8 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
             ws.write(1, j, h, hdr)
         if not len(qd):
             ws.write(2, 0, "No accounts in this segment for this workbook.", lab)
-        for j, (src, _, mk, kd) in enumerate(qm):
+        cols = []
+        for src, _, mk, kd in qm:
             s = qd[src]
             if kd == "date":
                 vals = [None if _null(v) else _serial(v) for v in s]
@@ -1028,7 +1029,16 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
                 vals = [None if _null(v) else float(v) for v in s]
             else:
                 vals = [None if _null(v) else str(v) for v in s]
-            ws.write_column(2, j, vals, cell[kd])
+            cols.append((vals, cell[kd]))
+        for i in range(len(qd)):                       # constant_memory requires row-major writes
+            for j, (vals, fmt_) in enumerate(cols):
+                v = vals[i]
+                if v is None:
+                    continue
+                if isinstance(v, str):
+                    ws.write_string(2 + i, j, v, fmt_)
+                else:
+                    ws.write_number(2 + i, j, v, fmt_)
         ws.set_column(0, len(qm) - 1, 14); ws.set_column(len(qm) - 1, len(qm) - 1, 40)
         ws.freeze_panes(2, 0); ws.autofilter(1, 0, 1 + len(qd), len(qm) - 1)
 
