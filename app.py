@@ -257,7 +257,7 @@ if st.button("🚀 Generate model", type="primary"):
     st.session_state.update(res=res, sa=sa, info=info, generated=dt.datetime.now(), source=source, files={})
     kk = res["kpis"]; mt = res["tables"]["This month"]
     runs = st.session_state.setdefault("runs", [])
-    runs.append({"Source": source, "Scenario": P["scenario"], "Active accounts": kk["Active in scope"], "POS (₹)": kk["Total POS (₹)"],
+    runs.append({"When": dt.datetime.now().strftime("%d-%b %H:%M"), "Source": source, "Scenario": P["scenario"], "Active accounts": kk["Active in scope"], "POS (₹)": kk["Total POS (₹)"],
                  "Bad POS %": kk["Bad loan % of POS"], "POS at risk (₹)": kk["POS at risk next month (₹)"],
                  "Expected loss (₹)": kk["Expected loss next month (₹)"], "Paid %": mt.iloc[0]["% of active"],
                  "Resolved %": mt.iloc[1]["% of active"], "Collection eff": kk["Collection efficiency"]})
@@ -394,6 +394,17 @@ with tabs[0]:
         show(T["Score deciles"])
         st.markdown("**Calibration** - average predicted next-month probability vs this month's observed roll")
         show(T["Calibration"])
+        st.markdown("**Risk drivers** - POS-weighted share of the base score")
+        show(T["Risk drivers"])
+    if "Vintage" in T:
+        with st.expander("Vintage curves - bad rate by disbursal cohort × MOB"):
+            tv = T["Vintage"]
+            pv = tv.pivot(index="MOB band", columns="Cohort", values="Bad rate")
+            pv = pv.reindex(["1-3", "4-6", "7-12", "13-24", "25-36", "37+"])
+            keep = sorted(pv.columns)[-6:]
+            st.caption("Point-in-time vintage: each account appears once, at its current MOB, so read each cohort down its own curve.")
+            st.line_chart(pv[keep], height=260)
+            show(tv)
     st.subheader("Payment projection")
     pp = D.loc[ACT]
     paid = pp["Projected payment"] == "Paid"
@@ -441,10 +452,15 @@ with tabs[0]:
                        f"{'never' if pmm >= 1 else f'{1 / (1 - pmm):.1f} months'}.")
     if st.session_state.get("runs"):
         with st.expander(f"Run history this session ({len(st.session_state['runs'])})"):
-            rh = pd.DataFrame(st.session_state["runs"]); rh.insert(0, "Run", range(1, len(rh) + 1))
+            rh = pd.DataFrame(st.session_state["runs"])
+            prev = st.file_uploader("Add a previous run history (CSV exported below)", type=["csv"], key="runs_up")
+            if prev is not None:
+                rh = pd.concat([pd.read_csv(prev), rh], ignore_index=True)
+            rh.insert(0, "Run", range(1, len(rh) + 1))
             show(rh)
             if len(rh) > 1:
                 st.line_chart(rh.set_index("Run")[["POS at risk (₹)", "Expected loss (₹)"]], height=200)
+            st.download_button("⬇️ Export run history (CSV)", rh.to_csv(index=False).encode(), "run_history.csv", "text/csv", key="runs_dl")
 
 
 # ------------------------------------------------------------------ Priority queue
@@ -617,10 +633,11 @@ with tabs[4]:
     st.caption("Extends the roll rates: each month the portfolio moves Current → 1-30 → 31-60 → 61+ with the stressed matrix "
                "of the selected scenario (61+ absorbing - no exits or cures modelled).")
     mk = model.markov_roll(res)
-    k1, k2, k3 = st.columns(3)
-    k1.metric("Expected months to 61+", f"{mk['expected_months']:.1f}")
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Expected months to 61+", f"{mk['expected_months']:.1f}", f"median {mk['median_months'] or '> 240'}", delta_color="off")
     k2.metric("Bad POS after 12 months", f"₹{mk['projection']['Bad POS (₹)'].iloc[-1]/1e7:,.2f} Cr")
-    k3.metric("Expected loss next month", f"₹{K['Expected loss next month (₹)']/1e7:,.2f} Cr", f"LGD {PP['lgd']:.0%}", delta_color="off")
+    k3.metric("Still not 61+ after 12 months", f"{mk['projection']['Surviving %'].iloc[-1]:.0%}")
+    k4.metric("Expected loss next month", f"₹{K['Expected loss next month (₹)']/1e7:,.2f} Cr", f"LGD {PP['lgd']:.0%}", delta_color="off")
     st.line_chart(mk["projection"].set_index("Month")[["Current", "1-30", "31-60", "61+"]], height=260)
     show(mk["projection"])
     with st.expander("Transition matrix & expected months to 61+ by bucket"):

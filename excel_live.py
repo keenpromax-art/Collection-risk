@@ -726,6 +726,9 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
            "LGD": lambda xr, rv, l: "=LGD", "Expected loss (₹)": lambda xr, rv, l: f"=D{xr}*E{xr}"}
     r = ftable(ws, r, 1, "8. Expected loss by bucket", T["Expected loss"], fel, {"Accounts": "int", "LGD": "pct", "POS at risk (₹)": "inr", "Expected loss (₹)": "inr"})
     r = ftable(ws, r, 1, "9. POS concentration (values at generation)", T["Concentration"], {}, {"Units": "int", "Top-10 POS share": "pct", "HHI": "dec"})
+    r = ftable(ws, r, 1, "10. Risk drivers - POS-weighted share of the base score", T["Risk drivers"], {}, {"Weight": "pct", "Share of score": "pct"})
+    if "Vintage" in T:
+        r = ftable(ws, r, 1, "11. Vintage - bad rate by disbursal cohort and MOB band (values at generation)", T["Vintage"], {}, {"Bad rate": "pct"})
 
     # ======================================================================= GEOGRAPHY (location in separate columns)
     gparts = {"State": [("State", "State")], "Zone": [("Zone", "Zone")], "Cluster": [("Cluster", "Cluster"), ("Zone", "Zone")],

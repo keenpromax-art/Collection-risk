@@ -1000,6 +1000,28 @@ def finalize(d, P, rd, roll, act_arr=None):
         conc.append({"Level": lvl, "Units": int(len(g)), "Top-10 POS share": float(sh.head(10).sum()), "HHI": float((sh ** 2).sum() * 10000)})
     T["Concentration"] = pd.DataFrame(conc)
 
+    # vintage: bad rate by disbursal cohort and MOB band (each account at its current MOB - a point-in-time vintage)
+    vo = d["disb_date"].notna().to_numpy() & amask
+    if vo.any():
+        vf = pd.DataFrame({"Cohort": d.loc[vo, "disb_date"].dt.to_period("M").astype(str).to_numpy(dtype=object),
+                           "MOB band": pd.cut(d.loc[vo, "mob"], [-1, 3, 6, 12, 24, 36, 1000], labels=["1-3", "4-6", "7-12", "13-24", "25-36", "37+"]).to_numpy(dtype=object),
+                           "bad": d.loc[vo, "Bad loan flag"].to_numpy(), "pos": d.loc[vo, "pos"].to_numpy()})
+        g = vf.groupby(["Cohort", "MOB band"], observed=True).agg(**{"Accounts": ("bad", "size"), "Bad accounts": ("bad", "sum"), "POS (₹)": ("pos", "sum")}).reset_index()
+        g["Bad rate"] = g["Bad accounts"] / g["Accounts"]
+        last = sorted(g["Cohort"].unique())[-12:]
+        T["Vintage"] = g[g["Cohort"].isin(last)].sort_values(["Cohort", "MOB band"], ascending=[False, True]).reset_index(drop=True)
+
+    # risk-driver attribution: POS-weighted share of the base score per component
+    w_ = np.array([P["weights"][c] for c, _ in COMPONENTS], float); w_ = w_ / w_.sum()
+    pos_a = d["pos"].to_numpy()[amask]
+    tot = float((d["Base risk score"].to_numpy()[amask] * pos_a).sum()) or 1.0
+    drv = []
+    for (c_, n_), wi in zip(COMPONENTS, w_):
+        pts = d[c_].to_numpy(dtype=float)[amask] * wi
+        drv.append({"Component": n_, "Weight": wi, "Avg points": pts.mean() if len(pts) else 0.0,
+                    "POS-weighted points": float((pts * pos_a).sum()), "Share of score": float((pts * pos_a).sum() / tot)})
+    T["Risk drivers"] = pd.DataFrame(drv).sort_values("Share of score", ascending=False).reset_index(drop=True)
+
     # full priority list per segment (ranked row labels only - the Excel queue sheets list every account)
     Q = {}
     seg_vals = a["Segment"].to_numpy(dtype=object); pri = a["Priority index"].to_numpy(); aidx = a.index.to_numpy()
@@ -1254,10 +1276,12 @@ def markov_roll(res, horizon=12):
     n0 = np.bincount(crank[act], minlength=4).astype(float)
     p = np.bincount(crank[act], weights=pos[act], minlength=4)
     n = n0.copy()
+    total = n0.sum() or 1.0
     rows = []
     for k in range(horizon + 1):
         rows.append({"Month": k, "Current": n[0], "1-30": n[1], "31-60": n[2], "61+": n[3],
-                     "Bad (31+) accounts": n[2] + n[3], "POS (₹)": p.sum(), "Bad POS (₹)": p[2] + p[3],
+                     "Bad (31+) accounts": n[2] + n[3], "Surviving %": 1 - n[3] / total,
+                     "POS (₹)": p.sum(), "Bad POS (₹)": p[2] + p[3],
                      "Bad % of POS": (p[2] + p[3]) / p.sum() if p.sum() else 0.0})
         n, p = n @ M, p @ M
     try:                                                   # expected months to reach 61+ (fundamental matrix)
@@ -1265,11 +1289,16 @@ def markov_roll(res, horizon=12):
     except np.linalg.LinAlgError:                           # a zero flow makes 31-60 absorbing
         t = np.full(3, np.inf)
     start = n0[:3] / n0[:3].sum() if n0[:3].sum() else np.array([1.0, 0.0, 0.0])
+    x, median = start.copy(), None                          # median months to 61+ (survival crosses 50%)
+    for k in range(1, 241):
+        x = x @ M[:3, :3]
+        if 1 - x.sum() >= 0.5:
+            median = k; break
     names = ["Current", "1-30", "31-60", "61+"]
     return {"matrix": pd.DataFrame(M, index=[f"From {x}" for x in names], columns=[f"To {x}" for x in names]),
             "projection": pd.DataFrame(rows),
             "time_by_state": pd.DataFrame({"Bucket": names[:3], "Expected months to 61+": t}),
-            "expected_months": float(start @ t)}
+            "expected_months": float(start @ t), "median_months": median}
 
 
 # ----------------------------------------------------------------------------- regions (for live Excel workbooks)
