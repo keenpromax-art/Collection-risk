@@ -1008,6 +1008,27 @@ def finalize(d, P, rd, roll, act_arr=None):
              "FINAL RISK SCORE", "Risk tier", "POS at risk", "Projected payment", "Collection action", "Priority index"]
     T["Unpaid top accounts"] = d.loc[u.nlargest(200, "Priority index").index, [c for c in ucols if c in d.columns]].reset_index(drop=True)
 
+    # product-specific views (SG and GEL have different customers and products)
+    for prod in ("SG", "GEL"):
+        pmask = amask & (d["product"].to_numpy() == prod)
+        px = d.loc[pmask]
+        pp_ = paid_m[d["product"].to_numpy()[amask] == prod]
+        cc_ = (d["crank"].to_numpy() < d["wrank"].to_numpy())[pmask]
+        rows_ = [{"Metric": lab, "Accounts": int(m_.sum()), "% of active": m_.sum() / max(1, len(px)),
+                  "POS (₹)": px.loc[m_, "pos"].sum(), "EMI (₹)": px.loc[m_, "emi"].sum(), "Arrears (₹)": px.loc[m_, "tarr"].sum()}
+                 for lab, m_ in [("Paid this month", pp_), ("Unpaid this month", ~pp_), ("Resolved - rolled back", cc_)]]
+        t_ = pd.DataFrame(rows_)
+        g_ = px.groupby("bucket", observed=True).agg(Active=("pos", "size"), POS=("pos", "sum"), Par=("POS at risk", "sum"))
+        t_b = pd.DataFrame({"Bucket": list(BUCKETS), "Active accounts": [int(g_["Active"].get(b, 0)) for b in BUCKETS],
+                            "POS (₹)": [g_["POS"].get(b, 0) for b in BUCKETS], "POS at risk (₹)": [g_["Par"].get(b, 0) for b in BUCKETS]})
+        t_b["Expected loss (₹)"] = t_b["POS at risk (₹)"] * P["lgd"]
+        P_ = px["Avg paid day"].notna() if "Avg paid day" in px else pd.Series(False, index=px.index)
+        pj_ = pd.DataFrame({"Day": px.loc[P_, "Avg paid day"].round().astype(int),
+                            "Paid": (px.loc[P_, "Projected payment"] == "Paid").astype(int)})
+        pj_ = pj_.groupby("Day").agg(Paid=("Paid", "sum"), Accounts=("Paid", "size")).reset_index()
+        pj_["Expected"] = pj_["Accounts"] - pj_["Paid"]
+        T[f"Product {prod}"] = {"summary": t_, "bucket": t_b, "projection": pj_[["Day", "Paid", "Expected"]]}
+
     # score validation: deciles, lift, Gini / KS
     n_a = max(1, len(a))
     srt = np.argsort(-a["FINAL RISK SCORE"].to_numpy(), kind="stable")

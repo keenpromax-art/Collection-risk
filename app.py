@@ -415,6 +415,16 @@ with tabs[0]:
     with zc2:
         st.markdown("**By cluster**"); show(T["This month x cluster"])
     st.markdown("**By zone and product (SG / GEL)**"); show(T["This month x zone x product"])
+    with st.expander("📊 Product view - SG and GEL"):
+        pw1, pw2 = st.columns(2)
+        for col_, prod in [(pw1, "SG"), (pw2, "GEL")]:
+            with col_:
+                st.markdown(f"**{prod}**")
+                if f"Product {prod}" in T:
+                    show(T[f"Product {prod}"]["summary"])
+                    show(T[f"Product {prod}"]["bucket"])
+                    st.caption("Expected payment day this month")
+                    st.bar_chart(T[f"Product {prod}"]["projection"].set_index("Day"))
     with st.expander("📉 Unpaid account analysis", expanded=True):
         st.caption("How much is paid, not paid and resolved this month - overall, by product and by bucket")
         show(T["Unpaid analysis"])

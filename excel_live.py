@@ -131,7 +131,7 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
 
     # ------------------------------------------------------------------ sheets (tab order)
     geo = [nm for nm in ["State", "Zone", "Cluster", "Branch", "Field officer"] if nm in T]
-    order = ["Assumptions", "Summary", "This_Month", "Roll_Rates", "Scenario_Analysis"]
+    order = ["Assumptions", "Summary", "This_Month", "Roll_Rates", "Scenario_Analysis", "Product_SG", "Product_GEL"]
     if live:
         order += ["Customer_Lookup"]
     order += [f"By_{nm.replace(' ', '_')}" for nm in geo]
@@ -792,6 +792,46 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
             r = ftable(ws, r, 1, ttl_, df_, {},
                        {"Accounts": "int", "Overdue": "int", "% of unpaid": "pct"})
     r = ftable(ws, r, 1, "21. Top unpaid accounts", T["Unpaid top accounts"], {}, {"dpd": "int", "pos": "inr", "tarr": "inr", "Priority index": "inr"})
+
+    # ======================================================================= PRODUCT SHEETS (SG / GEL)
+    for prod in ("SG", "GEL"):
+        pd_ = T[f"Product {prod}"]
+        ws = S[f"Product_{prod}"]; ws.set_column(0, 0, 2); ws.set_column(1, 1, 36); ws.set_column(2, 8, 16); ws.hide_gridlines(2)
+        ws.write(0, 1, f"{prod} - PRODUCT ANALYSIS" + ttl_suffix, title)
+        PC = f'(m_Active=1)*(m_Product="{prod}")*'
+        def pf(extra=""): return f"SUMPRODUCT({PC}{extra})"
+        fsum = {"Accounts": lambda xr, rv, l: f"={pf()}",
+                "% of active": lambda xr, rv, l: f"=IFERROR(C{xr}/{pf()},0)",
+                "POS (₹)": lambda xr, rv, l: f"={pf('*m_Pos')}",
+                "EMI (₹)": lambda xr, rv, l: f"={pf('*m_Emi')}",
+                "Arrears (₹)": lambda xr, rv, l: f"={pf('*m_TArr')}"}
+        def smc(rv):
+            if rv["Metric"] == "Unpaid this month": return "(1-" + PAIDC + ")"
+            if rv["Metric"] == "Resolved - rolled back": return "(m_CurRank<m_WasRank)"
+            return PAIDC
+        fsum = {"Accounts": lambda xr, rv, l: f"={pf(smc(rv))}",
+                "% of active": lambda xr, rv, l: f"=IFERROR(C{xr}/{pf()},0)",
+                "POS (₹)": lambda xr, rv, l: f"={pf(smc(rv) + '*m_Pos')}",
+                "EMI (₹)": lambda xr, rv, l: f"={pf(smc(rv) + '*m_Emi')}",
+                "Arrears (₹)": lambda xr, rv, l: f"={pf(smc(rv) + '*m_TArr')}"}
+        r = ftable(ws, 3, 1, "1. Collections & resolution", pd_["summary"], fsum, {"Accounts": "int", "% of active": "pct"})
+        fb_ = lambda xr, rv, l: f'={pf(f"(m_Bucket=$B{xr})")}'
+        fbk = {"Active accounts": fb_,
+               "POS (₹)": lambda xr, rv, l: f'={pf(f"(m_Bucket=$B{xr})*m_Pos")}',
+               "POS at risk (₹)": lambda xr, rv, l: f'={pf(f"(m_Bucket=$B{xr})*m_PosAtRisk")}',
+               "Expected loss (₹)": lambda xr, rv, l: f"=E{xr}*LGD"}
+        r = ftable(ws, r, 1, "2. Bucket risk & expected loss", pd_["bucket"], fbk, {"Active accounts": "int"})
+        r0 = r
+        r = ftable(ws, r, 1, "3. Payment projection - accounts by expected day", pd_["projection"], {}, {"Day": "int"})
+        npp = len(pd_["projection"])
+        if npp:
+            chp = wb.add_chart({"type": "column", "subtype": "stacked"})
+            chp.set_title({"name": f"{prod} - payment projection"})
+            chp.set_legend({"position": "bottom"})
+            cat = [f"Product_{prod}", r0 + 2, 0, r0 + 1 + npp, 0]
+            chp.add_series({"name": "Paid", "categories": cat, "values": [f"Product_{prod}", r0 + 2, 1, r0 + 1 + npp, 1], "fill": {"color": "#2E75B6"}})
+            chp.add_series({"name": "Expected", "categories": cat, "values": [f"Product_{prod}", r0 + 2, 2, r0 + 1 + npp, 2], "fill": {"color": "#9DC3E6"}})
+            ws.insert_chart(3, 7, chp, {"x_scale": 1.3, "y_scale": 1.1})
 
     # ======================================================================= GEOGRAPHY (location in separate columns)
     gparts = {"State": [("State", "State")], "Zone": [("Zone", "Zone")], "Cluster": [("Cluster", "Cluster"), ("Zone", "Zone")],
