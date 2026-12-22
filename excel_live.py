@@ -756,6 +756,21 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
         chp.add_series({"name": "Paid", "categories": cat, "values": ["This_Month", r0 + 2, 1, r0 + 1 + npp, 1], "fill": {"color": "#2E75B6"}})
         chp.add_series({"name": "Expected", "categories": cat, "values": ["This_Month", r0 + 2, 2, r0 + 1 + npp, 2], "fill": {"color": "#9DC3E6"}})
         ws.insert_chart(3, 10, chp, {"x_scale": 1.3, "y_scale": 1.1})
+    def NETC(s=""):
+        if s in M.BUCKETS: return f'(m_Active=1)*(m_Bucket="{s}")*'
+        if s in ("GEL", "SG"): return f'(m_Active=1)*(m_Product="{s}")*'
+        return "(m_Active=1)*"
+    fnet = {"Accounts": lambda xr, rv, l: f"=SUMPRODUCT({NETC(rv['Segment'])}1)" if rv["Segment"] != "Total active" else "=SUM(m_Active)",
+            "Paid accounts": lambda xr, rv, l: f"=SUMPRODUCT({NETC(rv['Segment'])}({PAIDC}))",
+            "Not paid accounts": lambda xr, rv, l: f"=SUMPRODUCT({NETC(rv['Segment'])}(1-{PAIDC}))",
+            "Paid POS (₹)": lambda xr, rv, l: f"=SUMPRODUCT({NETC(rv['Segment'])}({PAIDC})*m_Pos)",
+            "Not paid POS (₹)": lambda xr, rv, l: f"=SUMPRODUCT({NETC(rv['Segment'])}(1-{PAIDC})*m_Pos)",
+            "Resolved accounts": lambda xr, rv, l: f"=SUMPRODUCT({NETC(rv['Segment'])}(m_CurRank<m_WasRank))",
+            "Resolved POS (₹)": lambda xr, rv, l: f"=SUMPRODUCT({NETC(rv['Segment'])}(m_CurRank<m_WasRank)*m_Pos)",
+            "Not paid EMI (₹)": lambda xr, rv, l: f"=SUMPRODUCT({NETC(rv['Segment'])}(1-{PAIDC})*m_Emi)",
+            "Not paid arrears (₹)": lambda xr, rv, l: f"=SUMPRODUCT({NETC(rv['Segment'])}(1-{PAIDC})*m_TArr)"}
+    r = ftable(ws, r, 1, "13. Unpaid account analysis - paid, not paid and resolved POS", T["Unpaid analysis"], fnet,
+               {"Accounts": "int", "Paid accounts": "int", "Not paid accounts": "int", "Resolved accounts": "int"})
     def UP(xr, bucket=None):
         s = f"(m_Active=1)*(1-{PAIDC})*(m_Tier=$B{xr})"
         return s + f'*(m_Bucket="{bucket}")' if bucket else s
@@ -767,14 +782,16 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
           "Arrears (₹)": lambda xr, rv, l: f"=SUMPRODUCT({UP(xr)}*m_TArr)",
           "POS at risk (₹)": lambda xr, rv, l: f"=SUMPRODUCT({UP(xr)}*m_PosAtRisk)",
           "Expected loss (₹)": lambda xr, rv, l: f"={l['POS at risk (₹)']}{xr}*LGD"}
-    r = ftable(ws, r, 1, "13. Unpaid this month by risk tier", T["Unpaid"], fu,
+    r = ftable(ws, r, 1, "14. Unpaid by risk tier", T["Unpaid"], fu,
                {"Accounts": "int", "Current": "int", "1-30": "int", "31-60": "int"})
-    for k_, ttl_ in [("Unpaid x product", "14. Unpaid by product"), ("Unpaid x zone", "15. Unpaid by zone"),
-                     ("Unpaid x cluster", "16. Unpaid by cluster"), ("Unpaid x MOB band", "17. Unpaid by MOB band"),
-                     ("Unpaid x DPD band", "18. Unpaid by DPD band"), ("Unpaid x payment state", "19. Unpaid by payment state")]:
+    for n_, (k_, ttl_) in enumerate([("Unpaid x product", "15. Unpaid by product"), ("Unpaid x zone", "16. Unpaid by zone"),
+                                     ("Unpaid x cluster", "17. Unpaid by cluster"), ("Unpaid x MOB band", "18. Unpaid by MOB band"),
+                                     ("Unpaid x DPD band", "19. Unpaid by DPD band"), ("Unpaid x payment state", "20. Unpaid by payment state")], 15):
         if k_ in T:
-            r = ftable(ws, r, 1, ttl_, T[k_], {}, {"Accounts": "int", "Overdue": "int", "% of unpaid": "pct"})
-    r = ftable(ws, r, 1, "20. Top unpaid accounts", T["Unpaid top accounts"], {}, {"dpd": "int", "pos": "inr", "tarr": "inr", "Priority index": "inr"})
+            df_ = T[k_]; key_ = df_.columns[0]
+            r = ftable(ws, r, 1, ttl_, df_, {},
+                       {"Accounts": "int", "Overdue": "int", "% of unpaid": "pct"})
+    r = ftable(ws, r, 1, "21. Top unpaid accounts", T["Unpaid top accounts"], {}, {"dpd": "int", "pos": "inr", "tarr": "inr", "Priority index": "inr"})
 
     # ======================================================================= GEOGRAPHY (location in separate columns)
     gparts = {"State": [("State", "State")], "Zone": [("Zone", "Zone")], "Cluster": [("Cluster", "Cluster"), ("Zone", "Zone")],

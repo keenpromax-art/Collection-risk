@@ -960,6 +960,19 @@ def finalize(d, P, rd, roll, act_arr=None):
     un["Expected loss (₹)"] = un["POS at risk (₹)"] * P["lgd"]
     T["Unpaid"] = un
 
+    # headline money view: paid vs not paid vs resolved POS, overall / by product / by bucket
+    net_rows = []
+    for lab_, mask_ in [("Total active", np.ones(len(a), bool)), ("GEL", a["product"].to_numpy() == "GEL"),
+                        ("SG", a["product"].to_numpy() == "SG")] + [(b, a["bucket"].to_numpy() == b) for b in BUCKETS]:
+        x = a.loc[mask_]
+        p_ = paid_m[mask_]; c_ = cured[mask_]
+        net_rows.append({"Segment": lab_, "Accounts": int(mask_.sum()),
+                         "Paid accounts": int(p_.sum()), "Not paid accounts": int((~p_).sum()),
+                         "Paid POS (₹)": x.loc[p_, "pos"].sum(), "Not paid POS (₹)": x.loc[~p_, "pos"].sum(),
+                         "Resolved accounts": int(c_.sum()), "Resolved POS (₹)": x.loc[c_, "pos"].sum(),
+                         "Not paid EMI (₹)": x.loc[~p_, "emi"].sum(), "Not paid arrears (₹)": x.loc[~p_, "tarr"].sum()})
+    T["Unpaid analysis"] = pd.DataFrame(net_rows)
+
     # detailed unpaid analysis across the dimensions collections teams act on
     u = a.loc[~paid_m]
     dpd = u["dpd"].to_numpy(dtype=float)
@@ -982,12 +995,14 @@ def finalize(d, P, rd, roll, act_arr=None):
             continue
         f = pd.DataFrame({label: np.asarray(keys, dtype=object), "pos": u["pos"].to_numpy(), "tarr": u["tarr"].to_numpy(),
                           "emi": u["emi"].to_numpy(), "par": u["POS at risk"].to_numpy(), "overdue": overdue_day.to_numpy()})
+        f["cured_pos"] = np.where(cured[~paid_m], f["pos"], 0)
         g = f.groupby(label, observed=True).agg(Accounts=("pos", "size"), Overdue=("overdue", "sum"), POS=("pos", "sum"),
-                                                EMI=("emi", "sum"), Arrears=("tarr", "sum"), Par=("par", "sum"))
+                                                EMI=("emi", "sum"), Arrears=("tarr", "sum"), Par=("par", "sum"), CuredPos=("cured_pos", "sum"))
         t = g.reset_index()
         t["% of unpaid"] = t["Accounts"] / max(1, len(u))
         t["Expected loss (₹)"] = t["Par"] * P["lgd"]
-        t = t.rename(columns={"POS": "POS (₹)", "EMI": "EMI (₹)", "Arrears": "Arrears (₹)", "Par": "POS at risk (₹)"})
+        t = t.rename(columns={"POS": "Not paid POS (₹)", "EMI": "Not paid EMI (₹)", "Arrears": "Not paid arrears (₹)",
+                              "Par": "POS at risk (₹)", "CuredPos": "Resolved POS (₹)"})
         T[name] = t.sort_values("Accounts", ascending=False).reset_index(drop=True)
     ucols = ["acct", "state", "zone", "cluster", "branch", "fo", "product", "scheme", "bucket", "dpd", "pos", "tarr",
              "FINAL RISK SCORE", "Risk tier", "POS at risk", "Projected payment", "Collection action", "Priority index"]

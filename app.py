@@ -415,12 +415,16 @@ with tabs[0]:
     with zc2:
         st.markdown("**By cluster**"); show(T["This month x cluster"])
     st.markdown("**By zone and product (SG / GEL)**"); show(T["This month x zone x product"])
-    with st.expander("Unpaid account analysis", expanded=True):
+    with st.expander("📉 Unpaid account analysis", expanded=True):
+        st.caption("How much is paid, not paid and resolved this month - overall, by product and by bucket")
+        show(T["Unpaid analysis"])
         show(T["Unpaid"])
-        udim = st.selectbox("Break unpaid down by",
-                            [k for k in ("Unpaid x product", "Unpaid x zone", "Unpaid x cluster", "Unpaid x MOB band",
-                                         "Unpaid x DPD band", "Unpaid x payment state", "Unpaid x projected day") if k in T])
-        show(T[udim])
+        st.markdown("**All unpaid breakdowns**")
+        for k in ("Unpaid x product", "Unpaid x zone", "Unpaid x cluster", "Unpaid x MOB band",
+                  "Unpaid x DPD band", "Unpaid x payment state", "Unpaid x projected day"):
+            if k in T:
+                st.markdown(f"**{k.replace('Unpaid x ', '')}**")
+                show(T[k])
         st.markdown("**Top unpaid accounts** (highest priority)")
         show(T["Unpaid top accounts"].drop(columns=["Priority index"]))
     with st.expander(f"Score validation - Gini {K['Gini']:.2f} · KS {K['KS']:.2f}"):
