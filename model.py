@@ -907,6 +907,7 @@ def finalize(d, P, rd, roll, act_arr=None):
 
     T["This month"] = pd.DataFrame([
         mrow("Paid this month", paid_m), mrow("Resolved - rolled back", cured), mrow("Paid and resolved", paid_m & cured),
+        mrow("Unpaid this month", ~paid_m),
         {"Metric": "Closed this month (all accounts)", "Accounts": int(closed_m.sum()), "% of active": np.nan,
          "POS (₹)": d.loc[closed_m, "pos"].sum(), "EMI (₹)": d.loc[closed_m, "emi"].sum(), "Arrears (₹)": d.loc[closed_m, "tarr"].sum()}])
 
@@ -946,6 +947,18 @@ def finalize(d, P, rd, roll, act_arr=None):
     pj = pj.groupby("Day").agg(Paid=("Paid", "sum"), Accounts=("Paid", "size")).reset_index()
     pj["Expected"] = pj["Accounts"] - pj["Paid"]
     T["Payment projection"] = pj[["Day", "Paid", "Expected"]]
+
+    # unpaid this month, by risk tier (with the bucket split and the money at stake)
+    ut = a.loc[~paid_m]
+    tier_order = [t[1] for t in sorted(P["tiers"], key=lambda t: t[0])]
+    ug = pd.DataFrame({"tier": ut["Risk tier"].astype(object).to_numpy(), "bucket": ut["bucket"].astype(object).to_numpy(),
+                       "pos": ut["pos"].to_numpy(), "tarr": ut["tarr"].to_numpy(), "par": ut["POS at risk"].to_numpy()})
+    cnt = pd.crosstab(ug["tier"], ug["bucket"]).reindex(index=tier_order, columns=BUCKETS, fill_value=0)
+    tot = ug.groupby("tier").agg(**{"POS (₹)": ("pos", "sum"), "Arrears (₹)": ("tarr", "sum"), "POS at risk (₹)": ("par", "sum")}).reindex(tier_order).fillna(0)
+    un = pd.DataFrame({"Risk tier": tier_order, "Accounts": cnt.sum(axis=1).to_numpy(), **{b: cnt[b].to_numpy() for b in BUCKETS},
+                       **{c: tot[c].to_numpy() for c in ["POS (₹)", "Arrears (₹)", "POS at risk (₹)"]}})
+    un["Expected loss (₹)"] = un["POS at risk (₹)"] * P["lgd"]
+    T["Unpaid"] = un
 
     # score validation: deciles, lift, Gini / KS
     n_a = max(1, len(a))

@@ -399,7 +399,7 @@ with tabs[0]:
     st.subheader("This month - collections & resolution")
     mt = T["This month"]
     mc = st.columns(4)
-    for col_, i_, lab_ in [(mc[0], 0, "Paid this month"), (mc[1], 1, "Resolved this month"), (mc[2], 3, "Closed this month")]:
+    for col_, i_, lab_ in [(mc[0], 0, "Paid this month"), (mc[1], 1, "Resolved this month"), (mc[2], 4, "Closed this month")]:
         row_ = mt.iloc[i_]
         col_.metric(lab_, f"{int(row_['Accounts']):,}", f"{row_['% of active']:.1%} of active" if pd.notna(row_["% of active"]) else "", delta_color="off")
     mc[3].metric("Collection efficiency", f"{K['Collection efficiency']:.1%}", "paid EMI / due EMI", delta_color="off")
@@ -415,6 +415,7 @@ with tabs[0]:
     with zc2:
         st.markdown("**By cluster**"); show(T["This month x cluster"])
     st.markdown("**By zone and product (SG / GEL)**"); show(T["This month x zone x product"])
+    st.markdown("**Unpaid this month by risk tier**"); show(T["Unpaid"])
     with st.expander(f"Score validation - Gini {K['Gini']:.2f} · KS {K['KS']:.2f}"):
         st.caption("Decile 1 = highest scores. Lift = share of bad POS captured by the top deciles.")
         show(T["Score deciles"])

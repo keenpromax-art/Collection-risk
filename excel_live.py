@@ -686,14 +686,17 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
                        "Resolved = the current bucket is better than the was bucket this month (rolled back). Closed = accounts closed this month, all segments." if live else
                        "Collected = accounts whose Last Paid Date falls in the report month; resolved = rolled back this month. Values for the whole portfolio.", wrapnote)
         ws.set_row(1, 30)
-    MC = lambda extra="": ("(m_Active=1)*ISNUMBER(m_LastPaid)*(m_LastPaid>=DATE(YEAR(ReportDate),MONTH(ReportDate),1))"
-                           f"*(m_LastPaid<DATE(YEAR(ReportDate),MONTH(ReportDate)+1,1)){extra}")
+    PAIDC = ("ISNUMBER(m_LastPaid)*(m_LastPaid>=DATE(YEAR(ReportDate),MONTH(ReportDate),1))"
+             "*(m_LastPaid<DATE(YEAR(ReportDate),MONTH(ReportDate)+1,1))")
+    MC = lambda extra="": f"(m_Active=1)*{PAIDC}{extra}"
 
     def m_crit(rv):
         if rv["Metric"] == "Resolved - rolled back":
             return "(m_Active=1)*(m_CurRank<m_WasRank)"
         if rv["Metric"] == "Paid and resolved":
             return MC("*(m_CurRank<m_WasRank)")
+        if rv["Metric"] == "Unpaid this month":
+            return f"(m_Active=1)*(1-{PAIDC})"
         return MC()
 
     fmon = {"Accounts": lambda xr, rv, l: f"=SUMPRODUCT({m_crit(rv)})",
@@ -701,8 +704,8 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
             "POS (₹)": lambda xr, rv, l: f"=SUMPRODUCT({m_crit(rv)}*m_Pos)",
             "EMI (₹)": lambda xr, rv, l: f"=SUMPRODUCT({m_crit(rv)}*m_Emi)",
             "Arrears (₹)": lambda xr, rv, l: f"=SUMPRODUCT({m_crit(rv)}*m_TArr)"}
-    r = ftable(ws, 3, 1, "1. Collections & resolution (active loans)", T["This month"].iloc[:3], fmon, {"Accounts": "int", "% of active": "pct"})
-    cr = T["This month"].iloc[3]
+    r = ftable(ws, 3, 1, "1. Collections & resolution (active loans)", T["This month"].iloc[:4], fmon, {"Accounts": "int", "% of active": "pct"})
+    cr = T["This month"].iloc[4]
     ws.write(r, 1, "Closed this month (all accounts)", lab)
     ws.write_number(r, 2, float(cr["Accounts"]), cell["int"])
     ws.write_number(r, 4, float(cr["POS (₹)"]), cell["inr"])
@@ -753,6 +756,19 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
         chp.add_series({"name": "Paid", "categories": cat, "values": ["This_Month", r0 + 2, 1, r0 + 1 + npp, 1], "fill": {"color": "#2E75B6"}})
         chp.add_series({"name": "Expected", "categories": cat, "values": ["This_Month", r0 + 2, 2, r0 + 1 + npp, 2], "fill": {"color": "#9DC3E6"}})
         ws.insert_chart(3, 10, chp, {"x_scale": 1.3, "y_scale": 1.1})
+    def UP(xr, bucket=None):
+        s = f"(m_Active=1)*(1-{PAIDC})*(m_Tier=$B{xr})"
+        return s + f'*(m_Bucket="{bucket}")' if bucket else s
+    fu = {"Accounts": lambda xr, rv, l: f"=SUMPRODUCT({UP(xr)})",
+          "Current": lambda xr, rv, l: f"=SUMPRODUCT({UP(xr, 'Current')})",
+          "1-30": lambda xr, rv, l: f"=SUMPRODUCT({UP(xr, '1-30')})",
+          "31-60": lambda xr, rv, l: f"=SUMPRODUCT({UP(xr, '31-60')})",
+          "POS (₹)": lambda xr, rv, l: f"=SUMPRODUCT({UP(xr)}*m_Pos)",
+          "Arrears (₹)": lambda xr, rv, l: f"=SUMPRODUCT({UP(xr)}*m_TArr)",
+          "POS at risk (₹)": lambda xr, rv, l: f"=SUMPRODUCT({UP(xr)}*m_PosAtRisk)",
+          "Expected loss (₹)": lambda xr, rv, l: f"={l['POS at risk (₹)']}{xr}*LGD"}
+    r = ftable(ws, r, 1, "13. Unpaid this month by risk tier", T["Unpaid"], fu,
+               {"Accounts": "int", "Current": "int", "1-30": "int", "31-60": "int"})
 
     # ======================================================================= GEOGRAPHY (location in separate columns)
     gparts = {"State": [("State", "State")], "Zone": [("Zone", "Zone")], "Cluster": [("Cluster", "Cluster"), ("Zone", "Zone")],
