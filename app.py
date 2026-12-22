@@ -14,6 +14,23 @@ import excel_live
 import model
 import sample_data
 
+
+def _reload_if_changed(mod):
+    """Streamlit reruns this script on code changes but keeps imported modules cached -
+    reload our own modules when their file on disk changed."""
+    stamp = hashlib.md5(open(mod.__file__, "rb").read()).hexdigest()
+    if getattr(mod, "_STAMP", None) != stamp:
+        import importlib
+        mod = importlib.reload(mod)
+        mod._STAMP = stamp
+    return mod
+
+
+model = _reload_if_changed(model)
+excel_live = _reload_if_changed(excel_live)
+sample_data = _reload_if_changed(sample_data)
+STAMP = model._STAMP
+
 st.set_page_config(page_title="Collection Risk Model", page_icon="📉", layout="wide")
 
 TIER_COLORS = {"Critical": "#F8696B", "High": "#FFC000", "Moderate": "#FFEB84", "Low": "#C6E0B4"}
@@ -63,6 +80,12 @@ def load_demo(n: int):
 def clear_results():
     for k in ("res", "sa", "files", "plan"):
         st.session_state.pop(k, None)
+
+
+if "res" in st.session_state and st.session_state.get("res_stamp") != STAMP:
+    # the results were built by an older version of the code - drop them instead of crashing on missing fields
+    clear_results(); st.session_state.pop("res_stamp", None)
+    st.info("The model code was updated - press **Generate model** again.")
 
 
 # ------------------------------------------------------------------ sidebar: data + settings
@@ -254,7 +277,7 @@ if st.button("🚀 Generate model", type="primary"):
         res = model.run_source(up, up.name, P, prof, history=hist) if std is None else model.run_model(std, P, history=hist)
         sa = model.scenario_analysis(res)
         model.trim_memory()
-    st.session_state.update(res=res, sa=sa, info=info, generated=dt.datetime.now(), source=source, files={})
+    st.session_state.update(res=res, sa=sa, info=info, generated=dt.datetime.now(), source=source, files={}, res_stamp=STAMP)
     kk = res["kpis"]; mt = res["tables"]["This month"]
     runs = st.session_state.setdefault("runs", [])
     runs.append({"When": dt.datetime.now().strftime("%d-%b %H:%M"), "Source": source, "Scenario": P["scenario"], "Active accounts": kk["Active in scope"], "POS (₹)": kk["Total POS (₹)"],
