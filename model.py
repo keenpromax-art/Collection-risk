@@ -910,30 +910,34 @@ def finalize(d, P, rd, roll, act_arr=None):
         {"Metric": "Closed this month (all accounts)", "Accounts": int(closed_m.sum()), "% of active": np.nan,
          "POS (₹)": d.loc[closed_m, "pos"].sum(), "EMI (₹)": d.loc[closed_m, "emi"].sum(), "Arrears (₹)": d.loc[closed_m, "tarr"].sum()}])
 
-    def mtable(keys, label, attrs=()):
-        f = pd.DataFrame({"key": np.asarray(keys, dtype=object), "pos": a["pos"].to_numpy(), "emi": a["emi"].to_numpy(),
-                          "tarr": a["tarr"].to_numpy(), "paid": paid_m, "cured": cured})
+    def mtable(keys, attrs=()):
+        """keys = {column label: values} - one or more grouping columns; attrs = location columns attached by the most-accounts rule."""
+        kd = pd.DataFrame({lab: np.asarray(v, dtype=object) for lab, v in keys.items()})
+        kcols = list(kd.columns)
+        f = pd.DataFrame({"pos": a["pos"].to_numpy(), "emi": a["emi"].to_numpy(), "tarr": a["tarr"].to_numpy(),
+                          "paid": paid_m, "cured": cured})
         for at in attrs:
             f[at] = a[at].to_numpy()
+        f = pd.concat([kd, f], axis=1)
         f["paid_pos"] = np.where(paid_m, f["pos"], 0); f["paid_emi"] = np.where(paid_m, f["emi"], 0); f["cured_pos"] = np.where(cured, f["pos"], 0)
-        g = f.groupby("key").agg(Active=("pos", "size"), POS=("pos", "sum"), Paid=("paid", "sum"), PaidPOS=("paid_pos", "sum"),
+        g = f.groupby(kcols).agg(Active=("pos", "size"), POS=("pos", "sum"), Paid=("paid", "sum"), PaidPOS=("paid_pos", "sum"),
                                  PaidEMI=("paid_emi", "sum"), Cured=("cured", "sum"), CuredPOS=("cured_pos", "sum"))
         t = pd.DataFrame({"Active accounts": g["Active"], "Paid this month": g["Paid"],
                           "Paid %": g["Paid"] / g["Active"].replace(0, np.nan), "Resolved this month": g["Cured"],
                           "Resolved %": g["Cured"] / g["Active"].replace(0, np.nan), "EMI of paid (₹)": g["PaidEMI"],
                           "POS resolved (₹)": g["CuredPOS"]})
         if attrs:                                  # location columns, attached by the most-accounts rule
-            cc = f.groupby(["key"] + attrs).size().rename("n").reset_index()
-            cc = cc.sort_values("n", ascending=False, kind="stable").drop_duplicates("key").set_index("key")[attrs]
+            cc = f.groupby(kcols + list(attrs)).size().rename("n").reset_index()
+            cc = cc.sort_values("n", ascending=False, kind="stable").drop_duplicates(kcols).set_index(kcols)[list(attrs)]
             t = cc.join(t, how="right")
-        t.insert(0, label, t.index.astype(str))
-        t = t.rename(columns={at: at.title() for at in attrs})
+        t = t.reset_index().rename(columns={at: at.title() for at in attrs})
         return t.sort_values("Active accounts", ascending=False).reset_index(drop=True)
 
-    T["This month x product"] = mtable(a["product"].to_numpy(), "Product")
-    T["This month x MOB band"] = mtable(pd.cut(a["mob"], [-1, 3, 6, 12, 24, 36, 1000], labels=["1-3", "4-6", "7-12", "13-24", "25-36", "37+"]), "MOB band")
-    T["This month x zone"] = mtable(a["zone"].to_numpy(), "Zone")
-    T["This month x cluster"] = mtable(a["cluster"].to_numpy(), "Cluster", ["zone", "state"])
+    T["This month x product"] = mtable({"Product": a["product"].to_numpy()})
+    T["This month x MOB band"] = mtable({"MOB band": pd.cut(a["mob"], [-1, 3, 6, 12, 24, 36, 1000], labels=["1-3", "4-6", "7-12", "13-24", "25-36", "37+"])})
+    T["This month x zone"] = mtable({"Zone": a["zone"].to_numpy()})
+    T["This month x cluster"] = mtable({"Cluster": a["cluster"].to_numpy()}, ["zone", "state"])
+    T["This month x zone x product"] = mtable({"Zone": a["zone"].to_numpy(), "Product": a["product"].to_numpy()}).sort_values(["Zone", "Product"])
 
     # score validation: deciles, lift, Gini / KS
     n_a = max(1, len(a))
@@ -1008,7 +1012,7 @@ def finalize(d, P, rd, roll, act_arr=None):
                            "bad": d.loc[vo, "Bad loan flag"].to_numpy(), "pos": d.loc[vo, "pos"].to_numpy()})
         g = vf.groupby(["Cohort", "MOB band"], observed=True).agg(**{"Accounts": ("bad", "size"), "Bad accounts": ("bad", "sum"), "POS (₹)": ("pos", "sum")}).reset_index()
         g["Bad rate"] = g["Bad accounts"] / g["Accounts"]
-        last = sorted(g["Cohort"].unique())[-12:]
+        last = sorted(g["Cohort"].unique())[-40:]
         T["Vintage"] = g[g["Cohort"].isin(last)].sort_values(["Cohort", "MOB band"], ascending=[False, True]).reset_index(drop=True)
 
     # risk-driver attribution: POS-weighted share of the base score per component

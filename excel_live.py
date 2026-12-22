@@ -708,9 +708,9 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
         """extra(xr, rv) -> additional criteria, e.g. '*(m_Product=$B5)'."""
         return {"Active accounts": lambda xr, rv, l: f"=SUMPRODUCT((m_Active=1){extra(xr, rv)})",
                 "Paid this month": lambda xr, rv, l: f"=SUMPRODUCT({MC(extra(xr, rv))})",
-                "Paid %": lambda xr, rv, l: f"=IFERROR(D{xr}/C{xr},0)",
+                "Paid %": lambda xr, rv, l: f"=IFERROR({l['Paid this month']}{xr}/{l['Active accounts']}{xr},0)",
                 "Resolved this month": lambda xr, rv, l: f"=SUMPRODUCT((m_Active=1)*(m_CurRank<m_WasRank){extra(xr, rv)})",
-                "Resolved %": lambda xr, rv, l: f"=IFERROR(F{xr}/C{xr},0)",
+                "Resolved %": lambda xr, rv, l: f"=IFERROR({l['Resolved this month']}{xr}/{l['Active accounts']}{xr},0)",
                 "EMI of paid (₹)": lambda xr, rv, l: f"=SUMPRODUCT({MC(extra(xr, rv))}*m_Emi)",
                 "POS resolved (₹)": lambda xr, rv, l: f"=SUMPRODUCT((m_Active=1)*(m_CurRank<m_WasRank){extra(xr, rv)}*m_Pos)"}
     mf = {"Active accounts": "int", "Paid this month": "int", "Resolved this month": "int"}
@@ -720,6 +720,8 @@ def build_live_excel(res, mode="live", roll_source=None) -> bytes:
     r = ftable(ws, r, 1, "4. By zone", T["This month x zone"], month_fdict(lambda xr, rv: f"*(m_Zone=$B{xr})"), mf)
     r = ftable(ws, r, 1, "5. By cluster (location in separate columns)", T["This month x cluster"],
                month_fdict(lambda xr, rv: f"*(m_Cluster=$B{xr})"), mf)
+    r = ftable(ws, r, 1, "5b. By zone and product", T["This month x zone x product"],
+               month_fdict(lambda xr, rv: f"*(m_Zone=$B{xr})*(m_Product=$C{xr})"), mf)
     r = ftable(ws, r, 1, "6. Score validation - deciles and lift (values at generation)", T["Score deciles"], {})
     r = ftable(ws, r, 1, "7. Calibration - average predicted probability vs observed roll", T["Calibration"], {})
     fel = {"POS at risk (₹)": lambda xr, rv, l: f"=SUMIFS(m_PosAtRisk,m_Bucket,$B{xr})",

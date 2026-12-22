@@ -389,6 +389,7 @@ with tabs[0]:
         st.markdown("**By zone**"); show(T["This month x zone"])
     with zc2:
         st.markdown("**By cluster**"); show(T["This month x cluster"])
+    st.markdown("**By zone and product (SG / GEL)**"); show(T["This month x zone x product"])
     with st.expander(f"Score validation - Gini {K['Gini']:.2f} · KS {K['KS']:.2f}"):
         st.caption("Decile 1 = highest scores. Lift = share of bad POS captured by the top deciles.")
         show(T["Score deciles"])
