@@ -80,7 +80,8 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
     roll_source = roll_source or (RS_NAT if region else RS_LOCAL)
     SA = M.scenario_analysis(res)
     buf = io.BytesIO()
-    wb = Workbook(buf, {"constant_memory": True, "nan_inf_to_errors": True})
+    wb = Workbook(buf, {"constant_memory": True, "nan_inf_to_errors": True,
+                        "strings_to_formulas": False, "strings_to_urls": False})
 
     # ------------------------------------------------------------------ formats
     def F(**k):
@@ -1053,7 +1054,7 @@ def build_live_excel(res, mode="live", roll_source=None, guide=False) -> bytes:
             for j in range(1, len(levels)):
                 name = levels[j][2]
                 row_idx = f"ROW({name})-ROW(INDEX({name},1))+1"
-                f = f'=IFERROR(INDEX({name},AGGREGATE(15,6,({row_idx})/({crits[j - 1]}),ROW()-60)),"")'
+                f = f'=IFERROR(INDEX({name},_xlfn.AGGREGATE(15,6,({row_idx})/({crits[j - 1]}),ROW()-60)),"")'
                 ws.write_formula(60 + k, 18 + j, f, None, "")
         wb.define_name("LookupID", "=Customer_Lookup!$K$8"); wb.define_name("LookupRow", "=Customer_Lookup!$C$4")
         ws.data_validation(2, 2, 2, 2, {"validate": "list", "source": "=m_Acct", "error_type": "information", "error_title": "Not in list",
